@@ -148,6 +148,16 @@ pub(crate) fn in_dim(dim: &str) -> Vec<Waypoint> {
         .collect()
 }
 
+/// 0.13.0：这个位置附近是否已经有自动死亡点（避免重复创建）。
+pub(crate) fn has_death_near(dim: &str, x: f64, z: f64) -> bool {
+    lock(&LIST).iter().any(|point| {
+        point.dim == dim
+            && point.name.starts_with("死亡点")
+            && (point.pos[0] - x).abs() < 8.0
+            && (point.pos[2] - z).abs() < 8.0
+    })
+}
+
 /// 现在一共几个路点（给新路点起名、给默认色号）。
 pub(crate) fn count() -> usize {
     lock(&LIST).len()

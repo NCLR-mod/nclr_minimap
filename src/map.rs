@@ -45,8 +45,8 @@ use std::sync::{LazyLock, Mutex};
 use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    BlockState, BlockStates, ClientHost, DrawContext, Flow, GuiDraw, Heightmap, HostBlockStates,
-    LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    BlockState, BlockStates, ClientHost, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap,
+    HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
 };
@@ -122,6 +122,13 @@ const MAP_TABS: [(&str, &str); 4] = [
     ("末地", "minecraft:the_end"),
 ];
 
+/// 0.13.0：地图着色模式（Xaero 世界地图的着色切换）。
+const COLOR_MODES: [&str; 4] = ["标准", "高度", "群系", "光照"];
+/// 持久化地图缓存：只存地表层（mode 0）的有色格，限制总量避免超大文件。
+const CACHE_MAGIC: &[u8; 8] = b"NCLRMAP2";
+const CACHE_CELL_CAP: usize = 120_000;
+const CACHE_CELL_MIN: usize = 64;
+
 const TEXT: u32 = 0xFFFF_FFFF;
 const TEXT_DIM: u32 = 0xFFB8_C0C8;
 const GOLD: u32 = 0xFFFF_D24A;
@@ -156,6 +163,11 @@ struct Cell {
     color: u32,
     /// 已经算好明暗的最终颜色：画的时候直接用，不用每帧再查两次邻格。
     shaded: u32,
+    /// 0.13.0：群系配色（群系模式用）。
+    biome: u32,
+    /// 0.13.0：存档/采样时拿到的天空光、方块光（0..15，光照模式用）。
+    sky_light: u8,
+    block_light: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +175,8 @@ struct Marker {
     x: f64,
     z: f64,
     color: u32,
+    /// 0 敌对 / 1 玩家 / 2 被动 / 3 掉落物 / 4 死亡点。
+    kind: u8,
 }
 
 /// 一个采样间距（几格采一列）下的缓存。
@@ -303,11 +317,11 @@ fn grid(x: f64, q: i32) -> i32 {
 struct Terrain {
     batch: Vec<GuiDraw>,
     dim: String,
-    /// 画这份批次时的视野：中心 x/z、步长、列数、行数、格子边长、地图区矩形、采样间距、层级、层高。
-    key: [i64; 13],
-    /// 形状（不含中心）：缩放、列行数、格子边长、地图区、层级、层高，
-    /// 最后一位是"拖动中的半分辨率"。形状一样就能整体平移，不用重排。
-    shape: [i64; 12],
+    /// 画这份批次时的视野：中心 x/z、步长、列数、行数、格子边长、地图区矩形、采样间距、层级、层高、着色模式。
+    key: [i64; 14],
+    /// 形状（不含中心）：缩放、列行数、格子边长、地图区、层级、层高、
+    /// 拖动中的半分辨率、着色模式。形状一样就能整体平移，不用重排。
+    shape: [i64; 13],
     /// 这份批次是按哪个世界中心画的（平移的基准）。
     orig: [f64; 2],
     /// 已经整体平移了多少像素（相对 `orig`）。
@@ -325,8 +339,8 @@ impl Terrain {
         Self {
             batch: Vec::new(),
             dim: String::new(),
-            key: [i64::MIN; 13],
-            shape: [i64::MIN; 12],
+            key: [i64::MIN; 14],
+            shape: [i64::MIN; 13],
             orig: [0.0, 0.0],
             shift: [0, 0],
             filled: 0,
@@ -396,6 +410,20 @@ struct Maps {
     layer_mode: u8,
     /// Y 层切片看的是哪一层。
     layer_y: i32,
+    /// 0.13.0：着色模式（0 标准 / 1 高度 / 2 群系 / 3 光照）。
+    color_mode: u8,
+    /// 0.13.0：史莱姆区块叠加层（主世界，拿到世界种子时可用）。
+    slime: bool,
+    /// 0.13.0：自定义维度页签（按遇到顺序追加）。
+    dims: Vec<String>,
+    /// 0.13.0：页签超过 4 个时的翻页偏移。
+    tab_page: usize,
+    /// 0.13.0：地图缓存有未落盘改动。
+    dirty: bool,
+    /// 0.13.0：当前存档/服务器标识（决定缓存文件名，换世界清空内存地图）。
+    world_key: String,
+    /// 0.13.0：上一次看到的死亡点（用于自动创建「死亡点」标点）。
+    last_death: Option<(String, [i32; 3])>,
     lod_blocks: f64,
     lod_chunks: u64,
     lod_age: u64,
@@ -409,6 +437,13 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         current: String::new(),
         tab: 0,
         grid: false,
+        color_mode: 0,
+        slime: false,
+        dims: Vec::new(),
+        tab_page: 0,
+        dirty: false,
+        world_key: String::new(),
+        last_death: None,
         selected: None,
         drag: None,
         frames: 0,
@@ -486,10 +521,12 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     if !host.mod_screen_open(MAP_SCREEN) {
         return;
     }
+    ensure_world(host);
     let camera = host.camera();
     let mut st = lock(&STATE);
     st.frames = 0;
     st.tab = 0;
+    st.tab_page = 0;
     st.selected = None;
     st.drag = None;
     st.menu = None;
@@ -522,6 +559,14 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         open(host);
     }
     if CLOSE.swap(false, Ordering::Relaxed) {
+        ensure_world(host);
+        let (key, dirty) = {
+            let st = lock(&STATE);
+            (st.world_key.clone(), st.dirty)
+        };
+        if dirty && !key.is_empty() {
+            save_cache_to(host, &key);
+        }
         host.mod_screen_close(MAP_SCREEN);
         let mut st = lock(&STATE);
         st.frames = 0;
@@ -531,70 +576,136 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
     }
 }
 
-/// 每 10 tick 刷一次地图上的生物点。
+/// 每 10 tick 刷一次地图上的生物 / 玩家 / 掉落物 / 死亡点。
 pub(crate) fn scan_markers(host: &dyn ClientHost) {
     let mut markers = Vec::new();
-    if let Some(player) = host.local_player() {
-        if let Some(level) = player.level(host) {
-            if let Some(entities) = level.all_entities(host) {
-                for entity in entities {
-                    if markers.len() >= MARKER_SCAN_CAP {
-                        break;
-                    }
-                    let Some(pos) = entity.position(host) else {
-                        continue;
-                    };
-                    let id = entity
-                        .kind(host)
-                        .map(|kind| kind.id(host))
-                        .unwrap_or_default();
-                    if id.contains("item")
-                        || id.contains("arrow")
-                        || id.contains("experience")
-                        || id.contains("area_effect")
-                        || id.contains("marker")
-                        || id.contains("painting")
-                    {
-                        continue;
-                    }
-                    let color = if id == "minecraft:player" {
-                        0xFFFF_D700
-                    } else if id.contains("zombie")
-                        || id.contains("skeleton")
-                        || id.contains("creeper")
-                        || id.contains("spider")
-                        || id.contains("witch")
-                        || id.contains("enderman")
-                        || id.contains("phantom")
-                        || id.contains("pillager")
-                        || id.contains("blaze")
-                        || id.contains("slime")
-                        || id.contains("guardian")
-                    {
-                        0xFFFF_5555
-                    } else {
-                        0xFF55_FF55
-                    };
-                    markers.push(Marker {
-                        x: pos[0],
-                        z: pos[2],
-                        color,
-                    });
-                }
+    let cfg = cfg::cfg();
+    if cfg.mobs
+        && let Some(player) = host.local_player()
+        && let Some(level) = player.level(host)
+        && let Some(entities) = level.all_entities(host)
+    {
+        for entity in entities {
+            if markers.len() >= MARKER_SCAN_CAP {
+                break;
             }
-        }
-        if let (Some(camera), Some(death)) = (host.camera(), player.last_death_location(host)) {
-            if death.dimension().to_string() == camera.dimension {
-                let pos = death.pos();
-                markers.push(Marker {
-                    x: pos.x as f64 + 0.5,
-                    z: pos.z as f64 + 0.5,
-                    color: 0xFFFF_55FF,
-                });
+            let Some(pos) = entity.position(host) else {
+                continue;
+            };
+            let id = entity
+                .kind(host)
+                .map(|kind| kind.id(host))
+                .unwrap_or_default();
+            if id.contains("arrow")
+                || id.contains("experience")
+                || id.contains("area_effect")
+                || id.contains("marker")
+                || id.contains("painting")
+                || id.contains("dragon_part")
+                || id.contains("armor_stand")
+                || id.eq_ignore_ascii_case("minecraft:block_display")
+                || id.eq_ignore_ascii_case("minecraft:item_display")
+            {
+                continue;
             }
+            let (color, kind) = if id == "minecraft:player" {
+                (0xFF_FF_D7_00, 1u8)
+            } else if id.contains("item") {
+                (0xFF_66_CC_FF, 3u8)
+            } else if id.contains("zombie")
+                || id.contains("skeleton")
+                || id.contains("creeper")
+                || id.contains("spider")
+                || id.contains("witch")
+                || id.contains("enderman")
+                || id.contains("phantom")
+                || id.contains("pillager")
+                || id.contains("blaze")
+                || id.contains("slime")
+                || id.contains("guardian")
+                || id.contains("ghast")
+                || id.contains("hoglin")
+                || id.contains("piglin")
+                || id.contains("wither")
+                || id.contains("drowned")
+                || id.contains("ravager")
+                || id.contains("evoker")
+                || id.contains("vindicator")
+                || id.contains("vex")
+                || id.contains("shulker")
+                || id.contains("magma")
+                || id.contains("endermite")
+                || id.contains("silverfish")
+            {
+                (0xFF_FF_55_55, 0u8)
+            } else {
+                (0xFF_55_FF_55, 2u8)
+            };
+            markers.push(Marker {
+                x: pos[0],
+                z: pos[2],
+                color,
+                kind,
+            });
         }
     }
+    if let Some(player) = host.local_player()
+        && let (Some(camera), Some(death)) = (host.camera(), player.last_death_location(host))
+        && death.dimension().to_string() == camera.dimension
+    {
+        let pos = death.pos();
+        markers.push(Marker {
+            x: pos.x as f64 + 0.5,
+            z: pos.z as f64 + 0.5,
+            color: 0xFF_FF_55_FF,
+            kind: 4,
+        });
+    }
     lock(&STATE).markers = markers;
+}
+
+fn check_death_waypoint(host: &dyn ClientHost) {
+    let Some(player) = host.local_player() else {
+        return;
+    };
+    let Some(death) = player.last_death_location(host) else {
+        return;
+    };
+    let pos = death.pos();
+    let dim = death.dimension().to_string();
+    let current_key = (dim.clone(), [pos.x, pos.y, pos.z]);
+    let changed = {
+        let st = lock(&STATE);
+        st.last_death.as_ref() != Some(&current_key)
+    };
+    if !changed {
+        return;
+    }
+    lock(&STATE).last_death = Some(current_key);
+    if waypoints::has_death_near(&dim, pos.x as f64 + 0.5, pos.z as f64 + 0.5) {
+        return;
+    }
+    if let Some(saved) = waypoints::add_named(
+        host,
+        "死亡点",
+        [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5],
+        0xFF_FF_55_55,
+        &dim,
+    ) {
+        lock(&STATE).notice = Some((format!("已记录{}", saved), 0));
+    }
+}
+
+/// 0.13.0：原版每 10 tick 全量 scan_markers 太吃性能，改成
+/// 地图开着且开启「实体显示」才 2 秒扫一次；死亡点标点每 2 秒独立检查。
+pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
+    let ticks = cfg::ticks();
+    if ticks % 40 == 0 {
+        check_death_waypoint(host);
+    }
+    if mobs && is_open(host) && ticks % 10 == 0 {
+        scan_markers(host);
+    }
 }
 
 // ── 版面：全是屏幕尺寸的纯函数，画和点时用同一套 ──────────────────────
@@ -672,28 +783,100 @@ fn hit(rect: [f32; 4], point: [f32; 2]) -> bool {
         && point[1] <= rect[1] + rect[3]
 }
 
-// ── 0.12.0：Xaero 世界地图风格控件 ───────────────────────────────────
+// ── 0.12.0：Xaero 世界地图风格控件；0.13.0 支持自定义维度页签 ─────────
 
-fn tab_dim(tab: u8, current: &str) -> String {
-    match MAP_TABS.get(tab as usize).map(|(_, dim)| *dim) {
-        Some("") | None => current.to_string(),
-        Some(dim) => dim.to_string(),
+fn is_vanilla_dim(dim: &str) -> bool {
+    matches!(
+        dim,
+        "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
+    )
+}
+
+/// 页签列表：第 0 页永远是「玩家」（当前维度），后面是三个原版维度 + 遇到过的自定义维度。
+fn all_tab_dims(st: &Maps) -> Vec<String> {
+    let mut dims = vec![
+        st.current.clone(),
+        "minecraft:overworld".to_string(),
+        "minecraft:the_nether".to_string(),
+        "minecraft:the_end".to_string(),
+    ];
+    for dim in &st.dims {
+        if !dim.is_empty() && !dims.contains(dim) {
+            dims.push(dim.clone());
+        }
     }
+    dims
 }
 
 fn view_dim_of(st: &Maps) -> String {
-    tab_dim(st.tab, &st.current)
+    let dims = all_tab_dims(st);
+    dims.get(st.tab as usize)
+        .cloned()
+        .unwrap_or_else(|| st.current.clone())
 }
 
-fn tab_rects(_screen: [f32; 2]) -> [[f32; 4]; 4] {
-    const W: f32 = 64.0;
-    const H: f32 = 22.0;
-    const GAP: f32 = 4.0;
-    let mut out = [[0.0; 4]; 4];
-    for (index, rect) in out.iter_mut().enumerate() {
-        *rect = [8.0 + index as f32 * (W + GAP), 6.0, W, H];
+fn tab_title(index: usize, dim: &str) -> String {
+    if index == 0 {
+        "玩家".to_string()
+    } else {
+        match dim {
+            "minecraft:overworld" => "主世界".to_string(),
+            "minecraft:the_nether" => "下界".to_string(),
+            "minecraft:the_end" => "末地".to_string(),
+            other => {
+                let tail = other.rsplit(':').next().unwrap_or(other);
+                let mut chars = tail.chars();
+                match chars.next() {
+                    Some(first) => {
+                        format!("{}{}", first.to_uppercase(), chars.as_str())
+                    }
+                    None => "维度".to_string(),
+                }
+            }
+        }
     }
-    out
+}
+
+fn tab_page_for(count: usize, page: usize) -> usize {
+    if count <= 4 {
+        0
+    } else {
+        page.min(count - 4)
+    }
+}
+
+/// 返回当前可见页签的矩形与起始下标。页签超过 4 个时左边留出 ◀、右边留出 ▶。
+fn tab_rects(screen: [f32; 2], count: usize, page: usize) -> (Vec<[f32; 4]>, usize) {
+    let count = count.max(1);
+    let visible = count.min(4);
+    let page = tab_page_for(count, page);
+    let wide = count > 4;
+    let start_x = if wide { 34.0 } else { 8.0 };
+    let width = if wide { 56.0 } else { 64.0 };
+    let mut out = Vec::with_capacity(visible);
+    for slot in 0..visible {
+        out.push([start_x + slot as f32 * (width + 4.0), 6.0, width, 22.0]);
+    }
+    let _ = screen;
+    (out, page)
+}
+
+fn tab_arrow_rects(screen: [f32; 2], count: usize) -> (Option<[f32; 4]>, Option<[f32; 4]>) {
+    if count <= 4 {
+        return (None, None);
+    }
+    let right_x: f32 = 34.0 + 4.0 * (56.0 + 4.0);
+    let right = [right_x.min(screen[0] - 30.0), 6.0, 22.0, 22.0];
+    (Some([8.0, 6.0, 22.0, 22.0]), Some(right))
+}
+
+/// 左上第二排：着色模式、史莱姆区块叠加层。
+fn color_mode_rect() -> [f32; 4] {
+    [8.0, 60.0, 92.0, 22.0]
+}
+
+fn slime_rect() -> [f32; 4] {
+    [104.0, 60.0, 62.0, 22.0]
 }
 
 /// 右上角按钮列下面的一列小控件：缩小、放大、区块网格。
@@ -751,14 +934,27 @@ fn zoom_current(st: &mut Maps, screen: [f32; 2], point: Option<[f32; 2]>, factor
 
 fn switch_tab(host: &dyn ClientHost, index: u8) {
     let mut st = lock(&STATE);
-    if index as usize >= MAP_TABS.len() {
+    let dims = all_tab_dims(&st);
+    if index as usize >= dims.len() {
         return;
     }
     st.tab = index;
+    let count = dims.len();
+    let index_usize = index as usize;
+    if count > 4 {
+        if index_usize < st.tab_page {
+            st.tab_page = index_usize;
+        } else if index_usize >= st.tab_page + 4 {
+            st.tab_page = index_usize - 3;
+        }
+        st.tab_page = st.tab_page.min(count - 4);
+    } else {
+        st.tab_page = 0;
+    }
     st.selected = None;
     st.menu = None;
     st.info = None;
-    let dim = tab_dim(index, &st.current);
+    let dim = dims[index as usize].clone();
     let live = host
         .camera()
         .is_some_and(|camera| camera.dimension == dim);
@@ -773,6 +969,39 @@ fn switch_tab(host: &dyn ClientHost, index: u8) {
     } else {
         cache.follow = false;
     }
+}
+
+fn cycle_tab(host: &dyn ClientHost) {
+    let next = {
+        let st = lock(&STATE);
+        let count = all_tab_dims(&st).len();
+        ((st.tab as usize + 1) % count) as u8
+    };
+    switch_tab(host, next);
+}
+
+fn cycle_color_mode() {
+    let mut st = lock(&STATE);
+    st.color_mode = (st.color_mode + 1) % COLOR_MODES.len() as u8;
+    let clock = st.frames;
+    st.notice = Some((
+        format!("地图着色：{}", COLOR_MODES[st.color_mode as usize]),
+        clock,
+    ));
+}
+
+fn toggle_slime() {
+    let mut st = lock(&STATE);
+    st.slime = !st.slime;
+    let clock = st.frames;
+    st.notice = Some((
+        if st.slime {
+            "史莱姆区块：开（主世界）".to_string()
+        } else {
+            "史莱姆区块：关".to_string()
+        },
+        clock,
+    ));
 }
 
 fn pan_current(st: &mut Maps, dx: f32, dy: f32) {
@@ -843,6 +1072,557 @@ fn draw_chunk_grid(draw: &mut dyn DrawContext, area: [f32; 4], cx: f64, cz: f64,
         let sy = (my + ((gz as f64 * 16.0 - cz) / scale) as f32).round();
         if sy >= ry && sy <= ry + rh {
             draw.fill([rx, sy, rw, 1.0], line);
+        }
+    }
+}
+
+// ── 0.13.0：着色模式 / 史莱姆区块 / 地图缓存持久化 ─────────────────
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (((a >> 16) & 0xFF) as f32 * (1.0 - t) + ((b >> 16) & 0xFF) as f32 * t) as u32;
+    let g = (((a >> 8) & 0xFF) as f32 * (1.0 - t) + ((b >> 8) & 0xFF) as f32 * t) as u32;
+    let bl = ((a & 0xFF) as f32 * (1.0 - t) + (b & 0xFF) as f32 * t) as u32;
+    0xFF00_0000 | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (bl & 0xFF)
+}
+
+fn hsv_color(hue: f32, sat: f32, val: f32) -> u32 {
+    let h = (hue.rem_euclid(360.0)) / 60.0;
+    let c = val * sat;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = val - c;
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let r = ((r + m) * 255.0) as u32;
+    let g = ((g + m) * 255.0) as u32;
+    let b = ((b + m) * 255.0) as u32;
+    0xFF00_0000 | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+}
+
+/// 高度着色：低处深蓝/青，中段绿/黄，高处橙红到雪白。
+fn height_color(y: i32) -> u32 {
+    let t = ((y as f32 + 64.0) / 384.0).clamp(0.0, 1.0);
+    if t < 0.30 {
+        mix_rgb(0x1E_3A_8A, 0x2E_9E_4F, t / 0.30)
+    } else if t < 0.52 {
+        mix_rgb(0x2E_9E_4F, 0xE2_C2_3E, (t - 0.30) / 0.22)
+    } else if t < 0.72 {
+        mix_rgb(0xE2_C2_3E, 0xD9_6A_2B, (t - 0.52) / 0.20)
+    } else if t < 0.90 {
+        mix_rgb(0xD9_6A_2B, 0xA8_3C_3C, (t - 0.72) / 0.18)
+    } else {
+        mix_rgb(0xA8_3C_3C, 0xF2_F2_F2, (t - 0.90) / 0.10)
+    }
+}
+
+fn light_color(light: u8) -> u32 {
+    let t = light.min(15) as f32 / 15.0;
+    mix_rgb(0x10_18_30, 0xFF_F2_B8, t)
+}
+
+/// 群系配色：常见群系给固定色，其余按 id 稳定映射到色相。
+pub(crate) fn biome_color(id: &str) -> u32 {
+    let key = id.strip_prefix("minecraft:").unwrap_or(id);
+    match key {
+        "ocean" | "deep_ocean" | "warm_ocean" | "lukewarm_ocean" => 0xFF_2B_62_C4,
+        "cold_ocean" | "deep_cold_ocean" | "frozen_ocean" | "deep_frozen_ocean" => 0xFF_3D_7C_D8,
+        "river" | "frozen_river" => 0xFF_3E_86_D6,
+        "plains" | "sunflower_plains" => 0xFF_7C_C8_58,
+        "meadow" => 0xFF_86_C8_62,
+        "forest" | "flower_forest" | "birch_forest" | "old_growth_birch_forest" => 0xFF_3E_8E_46,
+        "dark_forest" => 0xFF_2E_73_3A,
+        "jungle" | "sparse_jungle" | "bamboo_jungle" => 0xFF_2E_A8_3A,
+        "taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => 0xFF_4E_82_6A,
+        "snowy_taiga" | "snowy_plains" | "snowy_beach" | "frozen_peaks" | "jagged_peaks" | "ice_spikes" => 0xFF_DCEC_F5,
+        "desert" | "beach" => 0xFF_E6_D8_8C,
+        "savanna" | "windswept_savanna" => 0xFF_B0_B8_4A,
+        "badlands" | "eroded_badlands" | "wooded_badlands" => 0xFF_D2_7C_4A,
+        "swamp" | "mangrove_swamp" => 0xFF_5A_6E_3E,
+        "mushroom_fields" => 0xFF_A0_64_B8,
+        "cherry_grove" => 0xFF_E8_9A_BE,
+        "stony_peaks" | "stony_shore" | "windswept_gravelly_hills" | "windswept_hills" | "gravelly_mountains" => 0xFF_8A_8E_94,
+        "dripstone_caves" | "lush_caves" => 0xFF_5E_9E_8E,
+        "nether_wastes" | "crimson_forest" | "warped_forest" | "soul_sand_valley" | "basalt_deltas" => 0xFF_A8_40_40,
+        "the_end" | "end_barrens" | "end_highlands" | "end_midlands" | "small_end_islands" => 0xFF_D8_D0_78,
+        _ => {
+            let hash = key.bytes().fold(2166136261u32, |h, b| {
+                (h ^ b as u32).wrapping_mul(16777619)
+            });
+            hsv_color((hash % 360) as f32, 0.45, 0.78)
+        }
+    }
+}
+
+fn mode_cell_color(cell: &Cell, mode: u8) -> u32 {
+    if cell.color == 0 {
+        return 0;
+    }
+    match mode {
+        1 => height_color(cell.y.max(cell.top)),
+        2 => {
+            if cell.biome != 0 {
+                cell.biome
+            } else {
+                cell.color
+            }
+        }
+        3 => light_color(cell.sky_light.max(cell.block_light)),
+        _ => cell.shaded,
+    }
+}
+
+// ── 史莱姆区块（Java Random nextInt(10)==0） ───────────────────────
+
+fn java_next_int(seed: &mut i64, bound: i32) -> i32 {
+    let mut s = (*seed ^ 0x5DEECE66D) & ((1i64 << 48) - 1);
+    loop {
+        s = s.wrapping_mul(0x5DEECE66D).wrapping_add(0xB) & ((1i64 << 48) - 1);
+        let bits = (s >> 17) as i32;
+        let val = bits % bound;
+        if bits.wrapping_sub(val).wrapping_add(bound - 1) >= 0 {
+            *seed = s;
+            return val;
+        }
+    }
+}
+
+fn is_slime_chunk(world_seed: i64, cx: i32, cz: i32) -> bool {
+    let x = cx as i64;
+    let z = cz as i64;
+    let mut s = world_seed
+        .wrapping_add(x.wrapping_mul(x).wrapping_mul(4987142))
+        .wrapping_add(x.wrapping_mul(5947611))
+        .wrapping_add(z.wrapping_mul(z).wrapping_mul(4392871))
+        .wrapping_add(z.wrapping_mul(389711))
+        ^ 987234911i64;
+    java_next_int(&mut s, 10) == 0
+}
+
+fn draw_slime_chunks(
+    draw: &mut dyn DrawContext,
+    area: [f32; 4],
+    cx: f64,
+    cz: f64,
+    scale: f64,
+    seed: i64,
+) {
+    let [rx, ry, rw, rh] = area;
+    let mx = rx + rw * 0.5;
+    let my = ry + rh * 0.5;
+    let west = cx - (rw * 0.5) as f64 * scale;
+    let east = cx + (rw * 0.5) as f64 * scale;
+    let north = cz - (rh * 0.5) as f64 * scale;
+    let south = cz + (rh * 0.5) as f64 * scale;
+    let first_x = (west / 16.0).floor() as i64;
+    let last_x = (east / 16.0).floor() as i64;
+    let first_z = (north / 16.0).floor() as i64;
+    let last_z = (south / 16.0).floor() as i64;
+    if last_x - first_x > 80 || last_z - first_z > 80 || last_x < first_x || last_z < first_z {
+        return;
+    }
+    for chunk_x in first_x..=last_x {
+        for chunk_z in first_z..=last_z {
+            if !is_slime_chunk(seed, chunk_x as i32, chunk_z as i32) {
+                continue;
+            }
+            let x0 = mx + ((chunk_x as f64 * 16.0 - cx) / scale) as f32;
+            let z0 = my + ((chunk_z as f64 * 16.0 - cz) / scale) as f32;
+            let size = (16.0 / scale) as f32;
+            let x1 = x0 + size;
+            let y1 = z0 + size;
+            let left = x0.max(rx);
+            let top = z0.max(ry);
+            let right = x1.min(rx + rw);
+            let bottom = y1.min(ry + rh);
+            if right <= left || bottom <= top {
+                continue;
+            }
+            draw.fill([left, top, right - left, bottom - top], 0x66_3C_E0_3C);
+            if size >= 6.0 {
+                draw.fill([left, top, right - left, 1.0], 0xCC_3C_E0_3C);
+                draw.fill([left, top, 1.0, bottom - top], 0xCC_3C_E0_3C);
+            }
+        }
+    }
+}
+
+// ── 持久化地图缓存（按存档/服务器分文件） ───────────────────────────
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+fn compact_key(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    if clean.trim_matches('_').is_empty() {
+        "world".to_string()
+    } else {
+        clean
+    }
+}
+
+fn cache_file_name(world_key: &str) -> String {
+    format!("mapcache_{}.bin", compact_key(world_key))
+}
+
+fn compute_world_key(host: &dyn ClientHost) -> String {
+    if let Some(server) = host.client_session().client_server() {
+        if let Some(folder) = server.save_folder {
+            let hash = fnv1a(folder.as_bytes());
+            return format!("sp_{}_{:08x}", compact_key(&folder), hash as u32);
+        }
+        if let Some(address) = server.address {
+            return format!("mp_{:016x}", fnv1a(address.as_bytes()));
+        }
+        if let Some(name) = server.name {
+            return format!("sp_{:016x}", fnv1a(name.as_bytes()));
+        }
+    }
+    "default".to_string()
+}
+
+struct CacheReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    ok: bool,
+}
+
+impl<'a> CacheReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            ok: true,
+        }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if !self.ok || self.pos.checked_add(n)? > self.data.len() {
+            self.ok = false;
+            return None;
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Some(slice)
+    }
+    fn u8(&mut self) -> u8 {
+        self.take(1).map_or(0, |b| b[0])
+    }
+    fn u32(&mut self) -> u32 {
+        self.take(4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn i32(&mut self) -> i32 {
+        self.u32() as i32
+    }
+    fn f64(&mut self) -> f64 {
+        self.take(8).map_or(0.0, |b| {
+            f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        })
+    }
+    fn string(&mut self) -> String {
+        let len = self.u32() as usize;
+        if len > 4096 {
+            self.ok = false;
+            return String::new();
+        }
+        self.take(len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+fn recompute_shading(level: &mut Level, key: LevelKey) {
+    let keys: Vec<(i32, i32)> = level.cells.keys().copied().collect();
+    for grid_key in keys {
+        let Some(cell) = level.cells.get(&grid_key).copied() else {
+            continue;
+        };
+        if cell.color == 0 {
+            continue;
+        }
+        let shade = shade_of(level, key, grid_key, cell.y, cell.top);
+        if let Some(target) = level.cells.get_mut(&grid_key) {
+            target.shaded = shade_color(cell.color, shade);
+        }
+    }
+}
+
+fn load_cache(host: &dyn ClientHost, world_key: &str) {
+    let Ok(path) = ConfigPath::new(&cache_file_name(world_key)) else {
+        return;
+    };
+    let Ok(bytes) = host.data_files().read(&path) else {
+        return;
+    };
+    let mut reader = CacheReader::new(&bytes);
+    if reader.take(CACHE_MAGIC.len()) != Some(&CACHE_MAGIC[..]) {
+        return;
+    }
+    let dim_count = reader.u32() as usize;
+    if dim_count > 64 {
+        return;
+    }
+    let mut loaded: HashMap<String, DimCache> = HashMap::new();
+    let mut extras: Vec<String> = Vec::new();
+    for _ in 0..dim_count {
+        if !reader.ok {
+            return;
+        }
+        let dim = reader.string();
+        let center_x = reader.f64();
+        let center_z = reader.f64();
+        let scale = reader.f64().clamp(MIN_SCALE, MAX_SCALE);
+        let follow = reader.u8() != 0;
+        let level_count = (reader.u32() as usize).min(MAX_LEVELS);
+        let mut cache = DimCache::new();
+        cache.center_x = center_x;
+        cache.center_z = center_z;
+        cache.scale = scale;
+        cache.follow = follow;
+        cache.seeded = true;
+        for _ in 0..level_count {
+            let q = reader.i32().max(1);
+            let mode = reader.u8();
+            let layer_y = reader.i32();
+            let count = reader.u32() as usize;
+            if count > CACHE_CELL_CAP * 2 {
+                return;
+            }
+            let key: LevelKey = (q, mode, layer_y);
+            let mut cells: HashMap<(i32, i32), Cell> = HashMap::with_capacity(count.min(80000));
+            for _ in 0..count {
+                let gx = reader.i32();
+                let gz = reader.i32();
+                let y = reader.i32();
+                let top = reader.i32();
+                let color = reader.u32();
+                let biome = reader.u32();
+                let sky_light = reader.u8();
+                let block_light = reader.u8();
+                if !reader.ok {
+                    return;
+                }
+                if color != 0 {
+                    cells.insert(
+                        (gx, gz),
+                        Cell {
+                            y,
+                            top,
+                            color,
+                            shaded: 0,
+                            biome,
+                            sky_light,
+                            block_light,
+                        },
+                    );
+                }
+            }
+            if cells.len() >= CACHE_CELL_MIN {
+                let mut level = Level::new();
+                level.cells = cells;
+                level.built_cols = -1;
+                level.built_rows = -1;
+                recompute_shading(&mut level, key);
+                cache.levels.insert(key, level);
+            }
+        }
+        if !reader.ok {
+            return;
+        }
+        if dim.is_empty() {
+            continue;
+        }
+        if !is_vanilla_dim(&dim) && !extras.contains(&dim) {
+            extras.push(dim.clone());
+        }
+        loaded.insert(dim, cache);
+    }
+    if !reader.ok || loaded.is_empty() {
+        return;
+    }
+    let mut st = lock(&STATE);
+    for (dim, cache) in loaded {
+        st.caches.insert(dim, cache);
+    }
+    for dim in extras {
+        if !st.dims.contains(&dim) {
+            st.dims.push(dim);
+        }
+    }
+}
+
+fn save_cache_to(host: &dyn ClientHost, world_key: &str) {
+    if world_key.is_empty() {
+        return;
+    }
+    let Ok(path) = ConfigPath::new(&cache_file_name(world_key)) else {
+        return;
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(1 << 18);
+    out.extend_from_slice(CACHE_MAGIC);
+    let prepared: Vec<(String, DimCache)> = {
+        let st = lock(&STATE);
+        let mut dims: Vec<String> = st.caches.keys().cloned().collect();
+        dims.sort();
+        let mut list = Vec::new();
+        for dim in dims {
+            let Some(cache) = st.caches.get(&dim) else {
+                continue;
+            };
+            let has_surface = cache.levels.iter().any(|(key, level)| {
+                key.1 == 0 && level.cells.values().filter(|c| c.color != 0).count() >= CACHE_CELL_MIN
+            });
+            if !has_surface {
+                continue;
+            }
+            let mut copy = DimCache::new();
+            copy.center_x = cache.center_x;
+            copy.center_z = cache.center_z;
+            copy.scale = cache.scale;
+            copy.follow = cache.follow;
+            copy.seeded = cache.seeded;
+            for (key, level) in &cache.levels {
+                if key.1 != 0 {
+                    continue;
+                }
+                let mut small = Level::new();
+                for (grid_key, cell) in &level.cells {
+                    if cell.color != 0 {
+                        small.cells.insert(*grid_key, *cell);
+                    }
+                }
+                if small.cells.len() >= CACHE_CELL_MIN {
+                    copy.levels.insert(*key, small);
+                }
+            }
+            if !copy.levels.is_empty() {
+                list.push((dim, copy));
+            }
+        }
+        list
+    };
+    out.extend_from_slice(&(prepared.len() as u32).to_le_bytes());
+    let mut written = 0usize;
+    for (dim, cache) in &prepared {
+        out.extend_from_slice(&(dim.len() as u32).to_le_bytes());
+        out.extend_from_slice(dim.as_bytes());
+        out.extend_from_slice(&cache.center_x.to_le_bytes());
+        out.extend_from_slice(&cache.center_z.to_le_bytes());
+        out.extend_from_slice(&cache.scale.to_le_bytes());
+        out.push(if cache.follow { 1 } else { 0 });
+        let mut serialized: Vec<(LevelKey, Vec<((i32, i32), Cell)>)> = Vec::new();
+        for (key, level) in &cache.levels {
+            if written >= CACHE_CELL_CAP {
+                break;
+            }
+            let room = CACHE_CELL_CAP - written;
+            let mut cells: Vec<((i32, i32), Cell)> = level
+                .cells
+                .iter()
+                .filter(|(_, cell)| cell.color != 0)
+                .take(room)
+                .map(|(k, c)| (*k, *c))
+                .collect();
+            if cells.len() < CACHE_CELL_MIN {
+                continue;
+            }
+            cells.shrink_to_fit();
+            written += cells.len();
+            serialized.push((*key, cells));
+        }
+        out.extend_from_slice(&(serialized.len() as u32).to_le_bytes());
+        for (key, cells) in serialized {
+            out.extend_from_slice(&key.0.to_le_bytes());
+            out.push(key.1);
+            out.extend_from_slice(&key.2.to_le_bytes());
+            out.extend_from_slice(&(cells.len() as u32).to_le_bytes());
+            for ((gx, gz), cell) in cells {
+                out.extend_from_slice(&gx.to_le_bytes());
+                out.extend_from_slice(&gz.to_le_bytes());
+                out.extend_from_slice(&cell.y.to_le_bytes());
+                out.extend_from_slice(&cell.top.to_le_bytes());
+                out.extend_from_slice(&cell.color.to_le_bytes());
+                out.extend_from_slice(&cell.biome.to_le_bytes());
+                out.push(cell.sky_light);
+                out.push(cell.block_light);
+            }
+        }
+    }
+    if let Err(_) = host.data_files().write(&path, &out) {
+        return;
+    }
+    let mut st = lock(&STATE);
+    if st.world_key == world_key {
+        st.dirty = false;
+    }
+}
+
+/// 切存档 / 换服务器：把旧地图落盘，清空内存缓存，再读新世界的磁盘缓存。
+pub(crate) fn ensure_world(host: &dyn ClientHost) {
+    let key = compute_world_key(host);
+    let (old, was_dirty) = {
+        let st = lock(&STATE);
+        if st.world_key == key {
+            return;
+        }
+        (st.world_key.clone(), st.dirty)
+    };
+    if !old.is_empty() && was_dirty {
+        save_cache_to(host, &old);
+    }
+    {
+        let mut st = lock(&STATE);
+        st.caches.clear();
+        st.dims.clear();
+        st.tab = 0;
+        st.tab_page = 0;
+        st.selected = None;
+        st.menu = None;
+        st.info = None;
+        st.markers.clear();
+        st.last_death = None;
+        st.terrain = Terrain::new();
+        st.dirty = false;
+        st.world_key = key.clone();
+    }
+    load_cache(host, &key);
+}
+
+/// 每 tick 调用：每 20 tick 核对一次世界，每 600 tick 自动保存脏缓存。
+pub(crate) fn persist_tick(host: &mut dyn ClientHost) {
+    let ticks = cfg::ticks();
+    if ticks % 20 == 0 {
+        ensure_world(host);
+    }
+    if ticks % 600 == 0 {
+        let (dirty, key) = {
+            let st = lock(&STATE);
+            (st.dirty, st.world_key.clone())
+        };
+        if dirty && !key.is_empty() {
+            save_cache_to(host, &key);
         }
     }
 }
@@ -1022,6 +1802,12 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let cam = camera.position;
     let mut st = lock(&STATE);
     st.current = camera.dimension.clone();
+    if !is_vanilla_dim(&st.current) && !st.dims.contains(&st.current) {
+        let current_dim = st.current.clone();
+        st.dims.push(current_dim);
+    }
+    let tab_count = all_tab_dims(&st).len();
+    st.tab_page = tab_page_for(tab_count, st.tab_page);
     // 0.12.0：顶部四页标签。玩家页跟随当前维度并跟着玩家；主世界 / 下界 / 末地页
     // 可以切过去看这一维之前采过的地图（只有当前维度继续实时采样）。
     let view_dim = view_dim_of(&st);
@@ -1086,6 +1872,10 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         (0, 0)
     };
 
+    if live && cfg.map && (remaining != total || remaining == 0) {
+        st.dirty = true;
+    }
+
     // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
     //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
     let backdrop = if st.layer_mode == 0 {
@@ -1097,6 +1887,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 3) 地形：一份批次缓存着，视野没变、缓存没长就原样再交一次；
     //    重排时把同一行的同色格合并成一条，矩形数能少一大半。
+    let color_mode = st.color_mode;
     let shape = [
         (step * 1000.0) as i64,
         cols as i64,
@@ -1111,6 +1902,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         st.layer_y as i64,
         // 0.8.6：拖动中是半分辨率批次，跟静态批次分开缓存，松手后会重建全精度那份。
         if dragging { 1 } else { 0 },
+        // 0.13.0：着色模式切换要重画地形。
+        color_mode as i64,
     ];
     let key = [
         cx as i64,
@@ -1126,6 +1919,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         shape[8],
         shape[9],
         shape[10],
+        shape[12],
     ];
     let (filled, lod_blocks, lod_chunks) = {
         let Maps {
@@ -1190,8 +1984,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                     for col in (0..cols).step_by(stride as usize) {
                         let wx = cx + (col as f64 - cols as f64 * 0.5) * step;
                         let gx = grid(wx, q);
-                        // 明暗在写入时就算好了：这里每格只查一次表。
-                        let color = level.cells.get(&(gx, gz)).map_or(0, |found| found.shaded);
+                        // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
+                        let color = level
+                            .cells
+                            .get(&(gx, gz))
+                            .map_or(0, |found| mode_cell_color(found, color_mode));
                         if color != 0 {
                             filled += 1;
                         }
@@ -1275,6 +2072,13 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     if st.grid {
         draw_chunk_grid(draw, area, cx, cz, scale);
     }
+    // 0.13.0：史莱姆区块叠加层（仅主世界），需要当前存档能拿到世界种子（单机集成服务器）。
+    if st.slime
+        && view_dim == "minecraft:overworld"
+        && let Some(seed) = host.level(&view_dim).and_then(|level| level.seed(host))
+    {
+        draw_slime_chunks(draw, area, cx, cz, scale, seed);
+    }
 
     // 4) 0.8.6：红圈（实际渲染 LOD 边界）和它的说明文字都去掉了——
     //    看地图时它挡视线，也没人拿它做判断。LOD 数字不再计算（拖动时也不数了）。
@@ -1284,8 +2088,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let percent = (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0) as i32;
         let label = format!("地图加载中 {}%", percent);
         let lx = rx + 8.0;
-        draw.fill([lx - 6.0, ry + 64.0, draw.text_width(&label) + 12.0, 16.0], 0xA0_00_00_00);
-        draw.text(&label, [lx, ry + 68.0], 0xFF_FF_D24A, true);
+        draw.fill([lx - 6.0, ry + 90.0, draw.text_width(&label) + 12.0, 16.0], 0xA0_00_00_00);
+        draw.text(&label, [lx, ry + 94.0], 0xFF_FF_D24A, true);
     }
 
     // 5) 八向方位标。
@@ -1348,7 +2152,22 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             if sx < rx || sy < ry || sx > rx + rw || sy > ry + rh {
                 continue;
             }
-            draw.fill([sx - 2.0, sy - 2.0, 4.0, 4.0], marker.color);
+            match marker.kind {
+                1 => {
+                    // 其他玩家：金色菱形 + 白边。
+                    draw.fill([sx - 3.0, sy - 3.0, 6.0, 6.0], marker.color);
+                    draw.fill([sx - 1.0, sy - 3.0, 2.0, 6.0], 0xFF_FF_FF_FF);
+                    draw.fill([sx - 3.0, sy - 1.0, 6.0, 2.0], 0xFF_FF_FF_FF);
+                }
+                4 => {
+                    // 死亡点：粉色十字。
+                    draw.fill([sx - 3.0, sy - 1.0, 6.0, 2.0], marker.color);
+                    draw.fill([sx - 1.0, sy - 3.0, 2.0, 6.0], marker.color);
+                }
+                3 => draw.fill([sx - 1.5, sy - 1.5, 3.0, 3.0], marker.color),
+                2 => draw.fill([sx - 1.5, sy - 1.5, 3.0, 3.0], marker.color),
+                _ => draw.fill([sx - 2.0, sy - 2.0, 4.0, 4.0], marker.color),
+            }
         }
     }
 
@@ -1390,18 +2209,41 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     st.frames = st.frames.wrapping_add(1);
     let clock = st.frames;
-    let (tab_now, layer_mode, layer_y, grid_now) =
-        (st.tab, st.layer_mode, st.layer_y, st.grid);
+    let (tab_now, layer_mode, layer_y, grid_now, color_now, slime_now) = (
+        st.tab,
+        st.layer_mode,
+        st.layer_y,
+        st.grid,
+        st.color_mode,
+        st.slime,
+    );
+    let (tab_dims_now, tab_page_now) = (all_tab_dims(&st), st.tab_page);
     drop(st);
 
-    // 9) 0.12.0：顶部四页标签（玩家 / 主世界 / 下界 / 末地，选中页绿条）、
-    //    左上洞穴层控件、右上缩小/放大/网格按钮。
-    let tabs = tab_rects(screen);
-    for (index, rect) in tabs.iter().enumerate() {
+    // 9) 0.13.0：顶部维度页签（玩家 / 原版维度 / 自定义维度，超 4 个时左右翻页）、
+    //    左上洞穴层与着色模式/史莱姆控件、右上缩小/放大/网格按钮。
+    let tab_total = tab_dims_now.len();
+    let (tabs, tab_page) = tab_rects(screen, tab_total, tab_page_now);
+    for (slot, rect) in tabs.iter().enumerate() {
+        let index = tab_page + slot;
+        let Some(dim) = tab_dims_now.get(index) else {
+            continue;
+        };
         let active = index == tab_now as usize;
-        let _ = draw.widget_button(*rect, &Text::literal(MAP_TABS[index].0), true, active);
+        let title = tab_title(index, dim);
+        let _ = draw.widget_button(*rect, &Text::literal(&title), true, active);
         if active {
             draw.fill([rect[0] + 3.0, rect[1] + rect[3] - 3.0, rect[2] - 6.0, 2.0], 0xFF_55_DD_55);
+        }
+    }
+    if tab_total > 4 {
+        let (left, right) = tab_arrow_rects(screen, tab_total);
+        if let Some(left) = left {
+            let _ = draw.widget_button(left, &Text::literal("<"), tab_page > 0, false);
+        }
+        if let Some(right) = right {
+            let can_right = tab_page + 4 < tab_total;
+            let _ = draw.widget_button(right, &Text::literal(">"), can_right, false);
         }
     }
     let zoom = zoom_rects(screen);
@@ -1418,6 +2260,13 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), true, false);
         let _ = draw.widget_button(layer_plus_rect(), &Text::literal("+"), true, false);
         draw.text(&format!("Y {}", layer_y), [104.0, 38.0], TEXT, true);
+    }
+    let mode_label = format!("模式:{}", COLOR_MODES[color_now as usize]);
+    let _ = draw.widget_button(color_mode_rect(), &Text::literal(&mode_label), true, color_now != 0);
+    let _ = draw.widget_button(slime_rect(), &Text::literal("史莱姆"), true, slime_now);
+    if slime_now {
+        let rect = slime_rect();
+        draw.fill([rect[0] + 2.0, rect[1] + rect[3] - 3.0, rect[2] - 4.0, 2.0], 0xFF_55_DD_55);
     }
 
     // 9b) 光标世界坐标 / 区块 / 当前比例（Xaero 世界地图那样的悬停提示）。
@@ -1776,7 +2625,7 @@ fn probe_host(
     }
     let (q, mode, layer_y) = key;
     let columns: Vec<(i32, i32)> = need.iter().map(|(gx, gz)| (*gx * q, *gz * q)).collect();
-    let Ok(heights) = host.client_surface_heights(&columns, Heightmap::WorldSurface) else {
+    let Ok(columns) = host.client_surface_columns(&columns, Heightmap::WorldSurface) else {
         // 拿不到高度（没有世界）：当"没加载"处理，保证队列能往前走。
         for grid_key in need {
             if level.missing.len() < MISSING_CAP {
@@ -1787,15 +2636,16 @@ fn probe_host(
     };
     // 0.3.x 每探一格都要 host.block_states() 一次；这里整个批次只开一次。
     let states = host.block_states();
-    for ((gx, gz), height) in need.iter().zip(heights) {
+    for ((gx, gz), column) in need.iter().zip(columns) {
         let (wx, wz) = (*gx * q, *gz * q);
-        let Some(top) = height else {
+        let Some(column) = column else {
             // 区块还没加载：记下来，隔一阵再试。
             if level.missing.len() < MISSING_CAP {
                 level.missing.insert((*gx, *gz));
             }
             continue;
         };
+        let top = column.height;
         let (color, found) = if mode == 0 {
             // 地表：普通维度从顶面往下探；下界走"玩家脚上皮往下"的洞穴带。
             column_color(host, world, &states, wx, wz, top, band)
@@ -1814,6 +2664,7 @@ fn probe_host(
         } else {
             top
         };
+        let biome = biome_color(&column.biome);
         insert_cell(
             level,
             key,
@@ -1823,6 +2674,9 @@ fn probe_host(
                 top: surface,
                 color,
                 shaded: 0,
+                biome,
+                sky_light: column.sky_light,
+                block_light: column.block_light,
             },
         );
     }
@@ -2933,10 +3787,37 @@ pub(crate) fn mouse_pressed(
         event.cancelled = true;
         return Flow::Cancel;
     }
-    // 0.12.0：顶部四页标签。
-    for (index, rect) in tab_rects(screen).iter().enumerate() {
+    // 0.13.0：顶部维度页签 + 超过 4 个时的左右翻页。
+    let (tab_total, tab_page_now) = {
+        let st = lock(&STATE);
+        (all_tab_dims(&st).len(), st.tab_page)
+    };
+    if tab_total > 4 {
+        let (left, right) = tab_arrow_rects(screen, tab_total);
+        if let Some(left) = left
+            && hit(left, point)
+        {
+            let mut st = lock(&STATE);
+            st.tab_page = st.tab_page.saturating_sub(1);
+            drop(st);
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        if let Some(right) = right
+            && hit(right, point)
+        {
+            let mut st = lock(&STATE);
+            let max_page = tab_total.saturating_sub(4);
+            st.tab_page = (st.tab_page + 1).min(max_page);
+            drop(st);
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+    }
+    let (tabs, page) = tab_rects(screen, tab_total, tab_page_now);
+    for (slot, rect) in tabs.iter().enumerate() {
         if hit(*rect, point) {
-            switch_tab(host, index as u8);
+            switch_tab(host, (page + slot) as u8);
             event.cancelled = true;
             return Flow::Cancel;
         }
@@ -2970,13 +3851,23 @@ pub(crate) fn mouse_pressed(
         event.cancelled = true;
         return Flow::Cancel;
     }
-    if hit(layer_minus_rect(), point) {
+    if hit(layer_minus_rect(), point) && lock(&STATE).layer_mode != 0 {
         step_layer(-8);
         event.cancelled = true;
         return Flow::Cancel;
     }
-    if hit(layer_plus_rect(), point) {
+    if hit(layer_plus_rect(), point) && lock(&STATE).layer_mode != 0 {
         step_layer(8);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(color_mode_rect(), point) {
+        cycle_color_mode();
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(slime_rect(), point) {
+        toggle_slime();
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -3212,6 +4103,24 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
             }
             // 0.12.0：Xaero 风格快捷键。
             "key.keyboard.g" => st.grid = !st.grid,
+            "key.keyboard.b" => {
+                drop(st);
+                cycle_color_mode();
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.o" => {
+                drop(st);
+                toggle_slime();
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.tab" => {
+                drop(st);
+                cycle_tab(host);
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
             "key.keyboard.c" => {
                 drop(st);
                 toggle_layer(host);

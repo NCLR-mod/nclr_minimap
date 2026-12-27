@@ -48,6 +48,10 @@ impl Hooks for MinimapMod {
         }
         // 传送后目标区块才加载出来时，落回真正的安全高度（0.11.3）。
         map::poll_landing(host);
+        // 0.13.0：地图持久化（每 20 tick 核对存档、600 tick 自动存脏缓存）+ 低频雷达/死亡点标点。
+        map::persist_tick(host);
+        let mobs = cfg::cfg().mobs;
+        map::tick_scan(host, mobs);
         // 地图菜单里点的「传送」：输入钩子只有 `&dyn ClientHost`（发不了聊天），
         // 命令先存在 map 里，在这里用 `&mut` 发出去——等同玩家自己敲 `/tp`。
         if let Some(line) = map::take_teleport() {
