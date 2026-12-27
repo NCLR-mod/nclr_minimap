@@ -26,7 +26,11 @@ pub(crate) struct Waypoint {
     pub(crate) color: u32,
     /// `minecraft:overworld` 之类；空串表示"哪一维都显示"。
     pub(crate) dim: String,
+    /// 0.14.0：Xaero 路点图标（0 首字母 / 1 星 / 2 心 / 3 旗帜 / 4 家 / 5 骷髅 / 6 菱形 / 7 十字）。
+    pub(crate) icon: u8,
 }
+
+pub(crate) const ICON_NAMES: [&str; 8] = ["首字母", "星标", "爱心", "旗帜", "家", "骷髅", "菱形", "十字"];
 
 static LIST: Mutex<Vec<Waypoint>> = Mutex::new(Vec::new());
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -99,6 +103,11 @@ pub(crate) fn ensure(host: &dyn ClientHost) {
             .and_then(|raw| u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16).ok())
             .unwrap_or(COLORS[0]);
         let dim = parts.next().unwrap_or("").trim().to_string();
+        let icon = parts
+            .next()
+            .and_then(|raw| raw.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+            % ICON_NAMES.len() as u8;
         list.push(Waypoint {
             name: if name.trim().is_empty() {
                 "标点".to_string()
@@ -108,6 +117,7 @@ pub(crate) fn ensure(host: &dyn ClientHost) {
             pos: [x, y, z],
             color,
             dim,
+            icon,
         });
     }
     NEXT.store(list.len() % COLORS.len(), Ordering::Relaxed);
@@ -121,13 +131,14 @@ fn save(host: &dyn ClientHost) {
     let mut text = String::from("# 名字|x|y|z|颜色|维度\n");
     for point in list.iter() {
         text.push_str(&format!(
-            "{}|{:.2}|{:.2}|{:.2}|{:08X}|{}\n",
+            "{}|{:.2}|{:.2}|{:.2}|{:08X}|{}|{}\n",
             point.name.replace('|', "_"),
             point.pos[0],
             point.pos[1],
             point.pos[2],
             point.color,
-            point.dim
+            point.dim,
+            point.icon
         ));
     }
     let _ = host.config_files().write(&path, text.as_bytes());
@@ -198,6 +209,7 @@ pub(crate) fn add_named(
         pos,
         color,
         dim: dim.to_string(),
+        icon: 0,
     };
     lock(&LIST).push(point);
     save(host);
@@ -243,6 +255,18 @@ pub(crate) fn update(
     drop(list);
     save(host);
     Some(final_name)
+}
+
+/// 0.14.0：轮换标点图标（Xaero 路点图标样式），返回新的图标编号。
+pub(crate) fn cycle_icon(host: &dyn ClientHost, name: &str) -> Option<u8> {
+    let icon = {
+        let mut list = lock(&LIST);
+        let point = list.iter_mut().find(|point| point.name == name)?;
+        point.icon = (point.icon + 1) % ICON_NAMES.len() as u8;
+        point.icon
+    };
+    save(host);
+    Some(icon)
 }
 
 /// 在脚下记一个路点，返回它的名字（给聊天栏报用）。

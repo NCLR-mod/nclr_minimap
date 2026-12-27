@@ -140,18 +140,26 @@ const PANEL_BG: u32 = 0xF0_14_1A_20;
 const PANEL_LINE: u32 = 0xFF_39_46_5A;
 const MENU_BG: u32 = 0xF2_1B_22_2B;
 
-/// 右键菜单的条目（0.6.0：去掉两项复制，新增"创建标点"）。
-const MENU_ITEMS: [&str; 4] = [
+/// 右键菜单的条目（0.14.0：新增"分享坐标到聊天栏"，像 Xaero 一样把坐标发给队友）。
+const MENU_ITEMS: [&str; 5] = [
     "区块与区域信息",
     "创建标点",
     "传送到对应维度",
     "传送到这里",
+    "分享坐标到聊天栏",
 ];
-const MENU_ACTIONS: [u8; 4] = [0, 1, 2, 3];
+const MENU_ACTIONS: [u8; 5] = [0, 1, 2, 3, 7];
 
-/// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、删除。
-const MENU_ITEMS_WAYPOINT: [&str; 4] = ["传送到这里", "传送到对应维度", "编辑标点", "删除标点"];
-const MENU_ACTIONS_WAYPOINT: [u8; 4] = [3, 2, 5, 4];
+/// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、换图标、分享、删除。
+const MENU_ITEMS_WAYPOINT: [&str; 6] = [
+    "传送到这里",
+    "传送到对应维度",
+    "编辑标点",
+    "切换标点图标",
+    "分享标点到聊天栏",
+    "删除标点",
+];
+const MENU_ACTIONS_WAYPOINT: [u8; 6] = [3, 2, 5, 6, 7, 4];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -170,13 +178,15 @@ struct Cell {
     block_light: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Marker {
     x: f64,
     z: f64,
     color: u32,
     /// 0 敌对 / 1 玩家 / 2 被动 / 3 掉落物 / 4 死亡点。
     kind: u8,
+    /// 0.14.0：悬停显示的名称（玩家 / 僵尸 / 掉落物 / 死亡点…）。
+    label: String,
 }
 
 /// 一个采样间距（几格采一列）下的缓存。
@@ -424,6 +434,8 @@ struct Maps {
     world_key: String,
     /// 0.13.0：上一次看到的死亡点（用于自动创建「死亡点」标点）。
     last_death: Option<(String, [i32; 3])>,
+    /// 0.14.0：是否显示地图上的标点（H 键开关，像 Xaero 的隐藏路点显示）。
+    show_waypoints: bool,
     lod_blocks: f64,
     lod_chunks: u64,
     lod_age: u64,
@@ -444,6 +456,7 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         dirty: false,
         world_key: String::new(),
         last_death: None,
+        show_waypoints: true,
         selected: None,
         drag: None,
         frames: 0,
@@ -608,10 +621,10 @@ pub(crate) fn scan_markers(host: &dyn ClientHost) {
             {
                 continue;
             }
-            let (color, kind) = if id == "minecraft:player" {
-                (0xFF_FF_D7_00, 1u8)
+            let (color, kind, label) = if id == "minecraft:player" {
+                (0xFF_FF_D7_00, 1u8, "玩家".to_string())
             } else if id.contains("item") {
-                (0xFF_66_CC_FF, 3u8)
+                (0xFF_66_CC_FF, 3u8, "掉落物".to_string())
             } else if id.contains("zombie")
                 || id.contains("skeleton")
                 || id.contains("creeper")
@@ -637,15 +650,16 @@ pub(crate) fn scan_markers(host: &dyn ClientHost) {
                 || id.contains("endermite")
                 || id.contains("silverfish")
             {
-                (0xFF_FF_55_55, 0u8)
+                (0xFF_FF_55_55, 0u8, pretty_entity(&id))
             } else {
-                (0xFF_55_FF_55, 2u8)
+                (0xFF_55_FF_55, 2u8, pretty_entity(&id))
             };
             markers.push(Marker {
                 x: pos[0],
                 z: pos[2],
                 color,
                 kind,
+                label,
             });
         }
     }
@@ -659,6 +673,7 @@ pub(crate) fn scan_markers(host: &dyn ClientHost) {
             z: pos.z as f64 + 0.5,
             color: 0xFF_FF_55_FF,
             kind: 4,
+            label: "死亡点".to_string(),
         });
     }
     lock(&STATE).markers = markers;
@@ -1491,10 +1506,10 @@ fn save_cache_to(host: &dyn ClientHost, world_key: &str) {
             let Some(cache) = st.caches.get(&dim) else {
                 continue;
             };
-            let has_surface = cache.levels.iter().any(|(key, level)| {
-                key.1 == 0 && level.cells.values().filter(|c| c.color != 0).count() >= CACHE_CELL_MIN
+            let has_any = cache.levels.iter().any(|(_, level)| {
+                level.cells.values().filter(|c| c.color != 0).count() >= CACHE_CELL_MIN
             });
-            if !has_surface {
+            if !has_any {
                 continue;
             }
             let mut copy = DimCache::new();
@@ -1504,9 +1519,6 @@ fn save_cache_to(host: &dyn ClientHost, world_key: &str) {
             copy.follow = cache.follow;
             copy.seeded = cache.seeded;
             for (key, level) in &cache.levels {
-                if key.1 != 0 {
-                    continue;
-                }
                 let mut small = Level::new();
                 for (grid_key, cell) in &level.cells {
                     if cell.color != 0 {
@@ -1533,7 +1545,9 @@ fn save_cache_to(host: &dyn ClientHost, world_key: &str) {
         out.extend_from_slice(&cache.scale.to_le_bytes());
         out.push(if cache.follow { 1 } else { 0 });
         let mut serialized: Vec<(LevelKey, Vec<((i32, i32), Cell)>)> = Vec::new();
-        for (key, level) in &cache.levels {
+        let mut levels_sorted: Vec<(&LevelKey, &Level)> = cache.levels.iter().collect();
+        levels_sorted.sort_by_key(|(key, _)| (key.1, key.0, key.2));
+        for (key, level) in levels_sorted {
             if written >= CACHE_CELL_CAP {
                 break;
             }
@@ -1743,6 +1757,21 @@ fn pretty_biome(id: &str) -> String {
     if let Some((_, zh)) = BIOMES.iter().find(|(key, _)| *key == name) {
         return (*zh).to_string();
     }
+    name.split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pretty_entity(id: &str) -> String {
+    let name = id.rsplit(':').next().unwrap_or(id);
     name.split('_')
         .filter(|word| !word.is_empty())
         .map(|word| {
@@ -2096,7 +2125,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     draw_compass(draw, area);
 
     // 6) 路点 + 生物点。
-    let points = if cfg.waypoints {
+    let show_points = st.show_waypoints;
+    let points = if cfg.waypoints && show_points {
         waypoints::in_dim(&view_dim)
     } else {
         Vec::new()
@@ -2124,7 +2154,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             );
             draw.fill([sx - 5.0, sy - 6.0, 10.0, 6.0], rgb | 0x60_00_00_00);
         }
-        waypoint_badge(draw, sx, sy, point.color, &point.name, picked);
+        waypoint_badge(draw, sx, sy, point.color, point.icon, &point.name, picked);
         marks.push((point.name.clone(), [sx - 8.0, sy - 8.0, 16.0, 16.0]));
         if picked {
             // 0.8.5：标点带上到玩家的水平距离，拖着地图看远处也知道「家还有多远」。
@@ -2145,12 +2175,27 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             ));
         }
     }
-    if cfg.mobs {
+    if cfg.mobs && live {
+        let mut hovered: Option<(String, [f32; 2], u32)> = None;
         for marker in &st.markers {
             let sx = mx + ((marker.x - cx) / scale) as f32;
             let sy = my + ((marker.z - cz) / scale) as f32;
             if sx < rx || sy < ry || sx > rx + rw || sy > ry + rh {
                 continue;
+            }
+            let dxm = mouse[0] - sx;
+            let dym = mouse[1] - sy;
+            if hovered.is_none() && dxm * dxm + dym * dym <= 64.0 {
+                hovered = Some((
+                    format!(
+                        "{}  X {} Z {}",
+                        marker.label,
+                        marker.x.floor() as i32,
+                        marker.z.floor() as i32
+                    ),
+                    [sx, sy],
+                    marker.color,
+                ));
             }
             match marker.kind {
                 1 => {
@@ -2168,6 +2213,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                 2 => draw.fill([sx - 1.5, sy - 1.5, 3.0, 3.0], marker.color),
                 _ => draw.fill([sx - 2.0, sy - 2.0, 4.0, 4.0], marker.color),
             }
+        }
+        if let Some(bubble_hit) = hovered {
+            bubbles.push(bubble_hit);
         }
     }
 
@@ -2974,30 +3022,122 @@ fn draw_panel(
     rows
 }
 
+fn wb_px(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    px: f32,
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gh: f32,
+    color: u32,
+) {
+    draw.fill(
+        [
+            (x + (gx - 3.5) * px).round(),
+            (y + (gy - 3.5) * px).round(),
+            gw * px,
+            gh * px,
+        ],
+        color,
+    );
+}
+
+/// 0.14.0：Xaero 路点图标——用 2px 点阵在色块里画星/心/旗/家/骷髅/菱形/十字。
+fn waypoint_glyph(draw: &mut dyn DrawContext, x: f32, y: f32, icon: u8) {
+    let px = 2.0_f32;
+    let white = 0xFF_FF_FF_FF;
+    match icon {
+        1 => {
+            wb_px(draw, x, y, px, 3.0, 0.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 3.0, 1.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 2.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 3.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 4.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 5.0, 2.0, 1.0, white);
+            wb_px(draw, x, y, px, 4.0, 5.0, 2.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 6.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 5.0, 6.0, 1.0, 1.0, white);
+        }
+        2 => {
+            wb_px(draw, x, y, px, 1.0, 1.0, 2.0, 1.0, white);
+            wb_px(draw, x, y, px, 4.0, 1.0, 2.0, 1.0, white);
+            wb_px(draw, x, y, px, 0.0, 2.0, 7.0, 2.0, white);
+            wb_px(draw, x, y, px, 1.0, 4.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 5.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 3.0, 6.0, 1.0, 1.0, white);
+        }
+        3 => {
+            wb_px(draw, x, y, px, 1.0, 0.0, 1.0, 7.0, white);
+            wb_px(draw, x, y, px, 2.0, 1.0, 4.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 2.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 3.0, 1.0, 1.0, white);
+        }
+        4 => {
+            wb_px(draw, x, y, px, 3.0, 0.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 1.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 2.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 3.0, 1.0, 4.0, white);
+            wb_px(draw, x, y, px, 5.0, 3.0, 1.0, 4.0, white);
+            wb_px(draw, x, y, px, 1.0, 6.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 3.0, 4.0, 1.0, 2.0, 0xCC_00_00_00);
+        }
+        5 => {
+            wb_px(draw, x, y, px, 1.0, 0.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 0.0, 1.0, 7.0, 4.0, white);
+            wb_px(draw, x, y, px, 1.0, 5.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 2.0, 1.0, 1.0, 0xCC_20_20_20);
+            wb_px(draw, x, y, px, 5.0, 2.0, 1.0, 1.0, 0xCC_20_20_20);
+            wb_px(draw, x, y, px, 2.0, 6.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 4.0, 6.0, 1.0, 1.0, white);
+        }
+        6 => {
+            wb_px(draw, x, y, px, 3.0, 0.0, 1.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 1.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 2.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 0.0, 3.0, 7.0, 1.0, white);
+            wb_px(draw, x, y, px, 1.0, 4.0, 5.0, 1.0, white);
+            wb_px(draw, x, y, px, 2.0, 5.0, 3.0, 1.0, white);
+            wb_px(draw, x, y, px, 3.0, 6.0, 1.0, 1.0, white);
+        }
+        7 => {
+            wb_px(draw, x, y, px, 3.0, 0.0, 1.0, 7.0, white);
+            wb_px(draw, x, y, px, 0.0, 3.0, 7.0, 1.0, white);
+        }
+        _ => {}
+    }
+}
+
 fn waypoint_badge(
     draw: &mut dyn DrawContext,
     x: f32,
     y: f32,
     color: u32,
+    icon: u8,
     name: &str,
     picked: bool,
 ) {
-    // 0.11.0：按 Xaero 路点样式——纯色块 + 白色首字母（带阴影），不再套黑框和黑芯。
+    // 0.11.0：按 Xaero 路点样式——纯色块 + 白色首字母（带阴影）；0.14.0 起可选 Xaero 风格图标。
     let size = if picked { 18.0 } else { 15.0 };
     let half = size * 0.5;
     draw.fill([x - half, y - half, size, size], color);
-    let letter = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    let tw = draw.text_width(&letter);
-    draw.text(
-        &letter,
-        [(x - tw * 0.5).round(), (y - 4.0).round()],
-        0xFF_FF_FF_FF,
-        true,
-    );
+    if icon == 0 {
+        let letter = name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default();
+        let tw = draw.text_width(&letter);
+        draw.text(
+            &letter,
+            [(x - tw * 0.5).round(), (y - 4.0).round()],
+            0xFF_FF_FF_FF,
+            true,
+        );
+    } else {
+        waypoint_glyph(draw, x, y, icon);
+    }
 }
 
 fn bubble(draw: &mut dyn DrawContext, x: f32, y: f32, text: &str, color: u32) {
@@ -3572,6 +3712,35 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
                 open_edit_dialog(host, &name);
             }
         }
+        6 => {
+            // 0.14.0：轮换标点图标（Xaero 风格点阵图标）。
+            if let Some(name) = menu.waypoint
+                && let Some(icon) = waypoints::cycle_icon(host, &name)
+            {
+                say(&format!(
+                    "标点图标：{}",
+                    waypoints::ICON_NAMES[icon as usize]
+                ));
+            }
+        }
+        7 => {
+            // 0.14.0：把坐标 / 标点分享到聊天栏。
+            let label = menu
+                .waypoint
+                .as_ref()
+                .map(|name| format!("标点「{}」", name))
+                .unwrap_or_else(|| "坐标".to_string());
+            let line = format!(
+                "[小地图] {} 位于 {}：X {} Y {} Z {}",
+                label,
+                dimension_name(&menu.dim),
+                menu.world[0],
+                menu.world[1],
+                menu.world[2]
+            );
+            queue_teleport(line);
+            say("已分享到聊天栏");
+        }
         _ => {
             // 传送到这里：点的就是这个维度里的这个坐标。
             teleport(
@@ -4094,6 +4263,16 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 return Flow::Cancel;
             }
             "key.keyboard.l" => st.list_open = !st.list_open,
+            "key.keyboard.h" => {
+                st.show_waypoints = !st.show_waypoints;
+                let text = if st.show_waypoints {
+                    "标点显示：开"
+                } else {
+                    "标点显示：关（按 H 恢复）"
+                };
+                let clock = st.frames;
+                st.notice = Some((text.to_string(), clock));
+            }
             "key.keyboard.p" | "key.keyboard.home" => {
                 drop(st);
                 switch_tab(host, 0);
