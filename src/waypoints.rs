@@ -194,6 +194,47 @@ pub(crate) fn add_named(
     Some(name)
 }
 
+/// 0.12.0：编辑已有标点（改名、改坐标、换色、换维度）。
+pub(crate) fn update(
+    host: &dyn ClientHost,
+    old_name: &str,
+    name: &str,
+    pos: [f64; 3],
+    color: u32,
+    dim: &str,
+) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(28)
+        .collect();
+    let base = if clean.trim().is_empty() {
+        old_name.to_string()
+    } else {
+        clean.trim().to_string()
+    };
+    let mut list = lock(&LIST);
+    let index = list.iter().position(|point| point.name == old_name)?;
+    let mut final_name = base.clone();
+    let mut suffix = 2;
+    while list
+        .iter()
+        .enumerate()
+        .any(|(i, point)| i != index && point.name == final_name)
+    {
+        final_name = format!("{base} {suffix}");
+        suffix += 1;
+    }
+    let point = &mut list[index];
+    point.name = final_name.clone();
+    point.pos = pos;
+    point.color = color;
+    point.dim = dim.to_string();
+    drop(list);
+    save(host);
+    Some(final_name)
+}
+
 /// 在脚下记一个路点，返回它的名字（给聊天栏报用）。
 pub(crate) fn add(host: &dyn ClientHost) -> Option<String> {
     let at = host.camera()?.position;

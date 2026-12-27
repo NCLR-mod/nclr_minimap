@@ -109,8 +109,18 @@ const MAX_LAYER_Y: i32 = 320;
 /// 一屏铺 398×278 ≈ 11 万格，同样的覆盖范围里地形细节再翻一倍（0.6.x 的四倍）。
 /// 填充仍然按 SCAN_MS 分批走，一帧只花十几毫秒，铺满大约十秒。
 const MAX_CELLS: f32 = 150_000.0;
-/// 一个 GUI 像素盖几个方块。0.10.1 起全屏世界地图固定比例，只保留拖动平移。
+/// 一个 GUI 像素盖几个方块。0.12.0 起滚轮 / ± 按钮 / 键盘可自由缩放。
 const DEFAULT_SCALE: f64 = 1.0;
+/// 世界地图缩放范围：越小越近，越大越远（和 Xaero 一样可缩很远）。
+const MIN_SCALE: f64 = 0.25;
+const MAX_SCALE: f64 = 64.0;
+/// 顶部四页标签：玩家（当前维度跟随）、主世界、下界、末地。
+const MAP_TABS: [(&str, &str); 4] = [
+    ("玩家", ""),
+    ("主世界", "minecraft:overworld"),
+    ("下界", "minecraft:the_nether"),
+    ("末地", "minecraft:the_end"),
+];
 
 const TEXT: u32 = 0xFFFF_FFFF;
 const TEXT_DIM: u32 = 0xFFB8_C0C8;
@@ -132,9 +142,9 @@ const MENU_ITEMS: [&str; 4] = [
 ];
 const MENU_ACTIONS: [u8; 4] = [0, 1, 2, 3];
 
-/// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——终于能直接传送到标点。
-const MENU_ITEMS_WAYPOINT: [&str; 3] = ["传送到这里", "传送到对应维度", "删除标点"];
-const MENU_ACTIONS_WAYPOINT: [u8; 3] = [3, 2, 4];
+/// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、删除。
+const MENU_ITEMS_WAYPOINT: [&str; 4] = ["传送到这里", "传送到对应维度", "编辑标点", "删除标点"];
+const MENU_ACTIONS_WAYPOINT: [u8; 4] = [3, 2, 5, 4];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -357,6 +367,8 @@ struct Dialog {
     color: usize,
     pos: [f64; 3],
     dim: String,
+    /// 0.12.0：编辑已有标点时存旧名字；新建时为 None。
+    editing: Option<String>,
 }
 
 struct Info {
@@ -368,6 +380,10 @@ struct Info {
 struct Maps {
     caches: HashMap<String, DimCache>,
     current: String,
+    /// 0.12.0：顶部四页标签选中的页（0 玩家 / 1 主世界 / 2 下界 / 3 末地）。
+    tab: u8,
+    /// 0.12.0：区块网格开关。
+    grid: bool,
     selected: Option<String>,
     drag: Option<Drag>,
     frames: u64,
@@ -391,6 +407,8 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
     Mutex::new(Maps {
         caches: HashMap::new(),
         current: String::new(),
+        tab: 0,
+        grid: false,
         selected: None,
         drag: None,
         frames: 0,
@@ -471,6 +489,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     let camera = host.camera();
     let mut st = lock(&STATE);
     st.frames = 0;
+    st.tab = 0;
     st.selected = None;
     st.drag = None;
     st.menu = None;
@@ -653,6 +672,181 @@ fn hit(rect: [f32; 4], point: [f32; 2]) -> bool {
         && point[1] <= rect[1] + rect[3]
 }
 
+// ── 0.12.0：Xaero 世界地图风格控件 ───────────────────────────────────
+
+fn tab_dim(tab: u8, current: &str) -> String {
+    match MAP_TABS.get(tab as usize).map(|(_, dim)| *dim) {
+        Some("") | None => current.to_string(),
+        Some(dim) => dim.to_string(),
+    }
+}
+
+fn view_dim_of(st: &Maps) -> String {
+    tab_dim(st.tab, &st.current)
+}
+
+fn tab_rects(_screen: [f32; 2]) -> [[f32; 4]; 4] {
+    const W: f32 = 64.0;
+    const H: f32 = 22.0;
+    const GAP: f32 = 4.0;
+    let mut out = [[0.0; 4]; 4];
+    for (index, rect) in out.iter_mut().enumerate() {
+        *rect = [8.0 + index as f32 * (W + GAP), 6.0, W, H];
+    }
+    out
+}
+
+/// 右上角按钮列下面的一列小控件：缩小、放大、区块网格。
+fn zoom_rects(screen: [f32; 2]) -> [[f32; 4]; 2] {
+    let side = side_rects(screen);
+    let x = side[0][0];
+    let y = side[2][1] + side[2][3] + 8.0;
+    [[x, y, 34.0, 22.0], [x, y + 26.0, 34.0, 22.0]]
+}
+
+fn grid_rect(screen: [f32; 2]) -> [f32; 4] {
+    let zoom = zoom_rects(screen);
+    [zoom[1][0], zoom[1][1] + 26.0, 34.0, 22.0]
+}
+
+fn layer_toggle_rect() -> [f32; 4] {
+    [8.0, 34.0, 62.0, 22.0]
+}
+
+fn layer_minus_rect() -> [f32; 4] {
+    [76.0, 34.0, 24.0, 22.0]
+}
+
+fn layer_plus_rect() -> [f32; 4] {
+    [154.0, 34.0, 24.0, 22.0]
+}
+
+/// 以 `anchor`（屏幕坐标）为锚点缩放：锚点下的世界坐标保持不动。
+fn zoom_cache(cache: &mut DimCache, anchor: Option<[f32; 2]>, area: [f32; 4], factor: f64) {
+    let old = cache.scale;
+    let new = (old * factor).clamp(MIN_SCALE, MAX_SCALE);
+    if (new - old).abs() < 1e-9 {
+        return;
+    }
+    if let Some(point) = anchor {
+        let mx = area[0] + area[2] * 0.5;
+        let my = area[1] + area[3] * 0.5;
+        let wx = cache.center_x + (point[0] - mx) as f64 * old;
+        let wz = cache.center_z + (point[1] - my) as f64 * old;
+        cache.center_x = wx - (point[0] - mx) as f64 * new;
+        cache.center_z = wz - (point[1] - my) as f64 * new;
+    }
+    cache.scale = new;
+}
+
+fn zoom_current(st: &mut Maps, screen: [f32; 2], point: Option<[f32; 2]>, factor: f64) {
+    let dim = view_dim_of(st);
+    let area = map_rect(screen);
+    if let Some(cache) = st.caches.get_mut(&dim) {
+        // 跟随玩家时以中心（玩家）缩放；手动拖动后以鼠标位置为锚点缩放。
+        let anchor = if cache.follow { None } else { point };
+        zoom_cache(cache, anchor, area, factor);
+    }
+}
+
+fn switch_tab(host: &dyn ClientHost, index: u8) {
+    let mut st = lock(&STATE);
+    if index as usize >= MAP_TABS.len() {
+        return;
+    }
+    st.tab = index;
+    st.selected = None;
+    st.menu = None;
+    st.info = None;
+    let dim = tab_dim(index, &st.current);
+    let live = host
+        .camera()
+        .is_some_and(|camera| camera.dimension == dim);
+    let cache = st.caches.entry(dim).or_insert_with(DimCache::new);
+    if live {
+        if let Some(camera) = host.camera() {
+            cache.center_x = camera.position[0];
+            cache.center_z = camera.position[2];
+        }
+        cache.follow = index == 0;
+        cache.seeded = true;
+    } else {
+        cache.follow = false;
+    }
+}
+
+fn pan_current(st: &mut Maps, dx: f32, dy: f32) {
+    let dim = view_dim_of(st);
+    if let Some(cache) = st.caches.get_mut(&dim) {
+        let scale = cache.scale.max(0.01);
+        cache.center_x += dx as f64 * scale;
+        cache.center_z += dy as f64 * scale;
+        cache.follow = false;
+    }
+}
+
+fn toggle_layer(host: &dyn ClientHost) {
+    let mut st = lock(&STATE);
+    if st.layer_mode == 0 {
+        st.layer_mode = 1;
+        if let Some(camera) = host.camera() {
+            st.layer_y = (camera.position[1].floor() as i32).clamp(MIN_LAYER_Y, MAX_LAYER_Y);
+        } else {
+            st.layer_y = st.layer_y.clamp(MIN_LAYER_Y, MAX_LAYER_Y);
+        }
+    } else {
+        st.layer_mode = 0;
+    }
+    let clock = st.frames;
+    let text = if st.layer_mode == 1 {
+        format!("洞穴模式 · Y {}", st.layer_y)
+    } else {
+        "返回地表模式".to_string()
+    };
+    st.notice = Some((text, clock));
+}
+
+fn step_layer(delta: i32) {
+    let mut st = lock(&STATE);
+    st.layer_y = (st.layer_y + delta).clamp(MIN_LAYER_Y, MAX_LAYER_Y);
+    let clock = st.frames;
+    st.notice = Some((format!("Y 层：{}", st.layer_y), clock));
+}
+
+fn draw_chunk_grid(draw: &mut dyn DrawContext, area: [f32; 4], cx: f64, cz: f64, scale: f64) {
+    let [rx, ry, rw, rh] = area;
+    let block_px = 16.0 / scale;
+    if block_px < 4.0 {
+        return;
+    }
+    let mx = rx + rw * 0.5;
+    let my = ry + rh * 0.5;
+    let west = cx - (rw * 0.5) as f64 * scale;
+    let east = cx + (rw * 0.5) as f64 * scale;
+    let north = cz - (rh * 0.5) as f64 * scale;
+    let south = cz + (rh * 0.5) as f64 * scale;
+    let line = 0x66_FF_FF_FF;
+    let first_x = (west / 16.0).ceil() as i64;
+    let last_x = (east / 16.0).floor() as i64;
+    let first_z = (north / 16.0).ceil() as i64;
+    let last_z = (south / 16.0).floor() as i64;
+    if last_x - first_x > 256 || last_z - first_z > 256 {
+        return;
+    }
+    for gx in first_x..=last_x {
+        let sx = (mx + ((gx as f64 * 16.0 - cx) / scale) as f32).round();
+        if sx >= rx && sx <= rx + rw {
+            draw.fill([sx, ry, 1.0, rh], line);
+        }
+    }
+    for gz in first_z..=last_z {
+        let sy = (my + ((gz as f64 * 16.0 - cz) / scale) as f32).round();
+        if sy >= ry && sy <= ry + rh {
+            draw.fill([rx, sy, rw, 1.0], line);
+        }
+    }
+}
+
 /// 面板里的行高，画和点都得一样。
 const ROW_H: f32 = 22.0;
 
@@ -827,24 +1021,22 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     let cam = camera.position;
     let mut st = lock(&STATE);
-    if st.current != camera.dimension {
-        st.current = camera.dimension.clone();
-    }
-    // 0.6.3：只画当前维度、永远以玩家为中心。没有页签，也不能拖动看别处，
-    // 打开后看到的就是这一屏采过的地形。
-    let view_dim = st.current.clone();
-    let live = true;
+    st.current = camera.dimension.clone();
+    // 0.12.0：顶部四页标签。玩家页跟随当前维度并跟着玩家；主世界 / 下界 / 末地页
+    // 可以切过去看这一维之前采过的地图（只有当前维度继续实时采样）。
+    let view_dim = view_dim_of(&st);
+    let live = view_dim == st.current;
     {
         let cache = st.caches.entry(view_dim.clone()).or_insert_with(DimCache::new);
         // 0.8.0：拖过地图就停在拖动的位置（手指滑动看周围），没拖过才一直跟着玩家。
-        if cache.follow {
+        if live && cache.follow {
             cache.center_x = cam[0];
             cache.center_z = cam[2];
         }
         cache.seeded = true;
     }
     // 0.8.5：视角是跟着玩家（follow）还是被手指拖住看别处。
-    let following = st.caches.get(&view_dim).is_some_and(|cache| cache.follow);
+    let following = live && st.caches.get(&view_dim).is_some_and(|cache| cache.follow);
 
     // 格子粗细：一帧别超过 4.5 万个格子，小屏也至少 2 像素。
     let cell = ((rw * rh / MAX_CELLS).sqrt())
@@ -1080,6 +1272,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     if !st.terrain.batch.is_empty() {
         let _ = draw.gui_paint(&st.terrain.batch);
     }
+    if st.grid {
+        draw_chunk_grid(draw, area, cx, cz, scale);
+    }
 
     // 4) 0.8.6：红圈（实际渲染 LOD 边界）和它的说明文字都去掉了——
     //    看地图时它挡视线，也没人拿它做判断。LOD 数字不再计算（拖动时也不数了）。
@@ -1089,8 +1284,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let percent = (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0) as i32;
         let label = format!("地图加载中 {}%", percent);
         let lx = rx + 8.0;
-        draw.fill([lx - 6.0, ry + 26.0, draw.text_width(&label) + 12.0, 16.0], 0xA0_00_00_00);
-        draw.text(&label, [lx, ry + 30.0], 0xFF_FF_D24A, true);
+        draw.fill([lx - 6.0, ry + 64.0, draw.text_width(&label) + 12.0, 16.0], 0xA0_00_00_00);
+        draw.text(&label, [lx, ry + 68.0], 0xFF_FF_D24A, true);
     }
 
     // 5) 八向方位标。
@@ -1195,21 +1390,71 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     st.frames = st.frames.wrapping_add(1);
     let clock = st.frames;
+    let (tab_now, layer_mode, layer_y, grid_now) =
+        (st.tab, st.layer_mode, st.layer_y, st.grid);
     drop(st);
 
-    // 9) 顶部四页标签：0.6.2 按要求整排去掉，地图铺到屏幕顶。
-    //    0.6.3 起连“切换/拖动改视野”也没有了：永远只看当前维度、只跟玩家。
+    // 9) 0.12.0：顶部四页标签（玩家 / 主世界 / 下界 / 末地，选中页绿条）、
+    //    左上洞穴层控件、右上缩小/放大/网格按钮。
+    let tabs = tab_rects(screen);
+    for (index, rect) in tabs.iter().enumerate() {
+        let active = index == tab_now as usize;
+        let _ = draw.widget_button(*rect, &Text::literal(MAP_TABS[index].0), true, active);
+        if active {
+            draw.fill([rect[0] + 3.0, rect[1] + rect[3] - 3.0, rect[2] - 6.0, 2.0], 0xFF_55_DD_55);
+        }
+    }
+    let zoom = zoom_rects(screen);
+    let _ = draw.widget_button(zoom[0], &Text::literal("-"), true, false);
+    let _ = draw.widget_button(zoom[1], &Text::literal("+"), true, false);
+    let gr = grid_rect(screen);
+    let _ = draw.widget_button(gr, &Text::literal("网格"), true, grid_now);
+    if grid_now {
+        draw.fill([gr[0] + 2.0, gr[1] + gr[3] - 3.0, gr[2] - 4.0, 2.0], 0xFF_55_DD_55);
+    }
+    let cave_label = if layer_mode == 0 { "洞穴模式" } else { "返回地表" };
+    let _ = draw.widget_button(layer_toggle_rect(), &Text::literal(cave_label), true, layer_mode != 0);
+    if layer_mode != 0 {
+        let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), true, false);
+        let _ = draw.widget_button(layer_plus_rect(), &Text::literal("+"), true, false);
+        draw.text(&format!("Y {}", layer_y), [104.0, 38.0], TEXT, true);
+    }
+
+    // 9b) 光标世界坐标 / 区块 / 当前比例（Xaero 世界地图那样的悬停提示）。
+    if hit(area, mouse) {
+        let wx = cx + (mouse[0] - mx) as f64 * scale;
+        let wz = cz + (mouse[1] - my) as f64 * scale;
+        let bx = wx.floor() as i32;
+        let bz = wz.floor() as i32;
+        let text = format!(
+            "X {} Z {} · 区块 {} {} · {:.2} 格/像素",
+            bx,
+            bz,
+            bx >> 4,
+            bz >> 4,
+            scale
+        );
+        let width = draw.text_width(&text) + 12.0;
+        let hx = (mouse[0] + 12.0).min(screen[0] - width - 6.0).max(6.0);
+        let hy = (mouse[1] + 14.0).min(bar_rect(screen)[1] - 22.0).max(30.0);
+        draw.fill([hx, hy, width, 18.0], 0xD8_0A_0F_14);
+        draw.fill([hx, hy, width, 1.0], PANEL_LINE);
+        draw.text(&text, [hx + 6.0, hy + 5.0], TEXT, true);
+    }
 
     // 10) 底部信息条：两边维度的坐标 + 生物群系。
-    draw_bar(draw, host, screen, camera.position, &view_dim);
+    let bar_pos = if live {
+        camera.position
+    } else {
+        [cx, cam[1], cz]
+    };
+    draw_bar(draw, host, screen, bar_pos, &view_dim);
 
-    // 11) 右上角一列：关闭、标点列表、回到玩家；右下角：放大、缩小。按钮一律原版 widget_button。
+    // 11) 右上角一列：关闭、标点列表、回到玩家；下面是缩小、放大、网格。按钮一律原版 widget_button。
     let side = side_rects(screen);
     let _ = draw.widget_button(side[0], &Text::literal("x"), true, false);
     let _ = draw.widget_button(side[1], &Text::literal("W"), true, false);
     let _ = draw.widget_button(side[2], &Text::literal("P"), true, false);
-
-    // 11b) 左侧 Y 层按钮列：0.6.2 整列去掉（地表 / ±1 / ±10 都不画、也不响应点击）。
 
     // 12) 路点列表（默认收起，W 或按钮打开）。
     let rows = if lock(&STATE).list_open {
@@ -1774,8 +2019,9 @@ fn draw_bar(
     let x = pos[0].floor() as i32;
     let y = pos[1].floor() as i32;
     let z = pos[2].floor() as i32;
-    let dim = lock(&STATE).current.clone();
-    let line1 = match dim.as_str() {
+    let current_dim = lock(&STATE).current.clone();
+    let dim = view_dim;
+    let line1 = match dim {
         "minecraft:the_nether" => format!(
             "下界：X {} Y {} Z {}    主世界：X {} Z {}",
             x,
@@ -1796,8 +2042,8 @@ fn draw_bar(
     };
     draw.text(&line1, [bx + 14.0, by + bh * 0.16], TEXT, true);
     // 第二行：生物群系（短剑图标 + 金色名字），末地/下界也一样。
-    let biome = if view_dim == dim {
-        biome_at(host, [x, y.max(-64) , z])
+    let biome = if view_dim == current_dim {
+        biome_at(host, [x, y.max(-64), z])
     } else {
         "—".to_string()
     };
@@ -2080,7 +2326,12 @@ fn draw_dialog(
     draw.fill([x, y + h - 1.0, w, 1.0], PANEL_LINE);
     draw.fill([x, y, 1.0, h], PANEL_LINE);
     draw.fill([x + w - 1.0, y, 1.0, h], PANEL_LINE);
-    draw.text("标点名称", [x + 18.0, y + 12.0], TEXT, true);
+    draw.text(
+        if dialog.editing.is_some() { "编辑标点" } else { "标点名称" },
+        [x + 18.0, y + 12.0],
+        TEXT,
+        true,
+    );
     draw.text("Y 层级", [x + 18.0, y + 62.0], 0xFF_C8_CF_D6, false);
     draw.text(
         "地表直接填；想标矿洞就填那一层的高度（-64 到 320）",
@@ -2122,6 +2373,24 @@ fn dialog_widget_rects(screen: [f32; 2]) -> ([f32; 4], [f32; 4], [f32; 4], [f32;
 }
 
 fn open_dialog(host: &dyn ClientHost, pos: [f64; 3], dim: String) {
+    open_dialog_inner(host, pos, dim, None);
+}
+
+/// 0.12.0：编辑已有标点（旧名字、Y、颜色预填）。
+fn open_edit_dialog(host: &dyn ClientHost, name: &str) {
+    let Some(point) = waypoints::find(name) else {
+        return;
+    };
+    let pos = [point.pos[0], point.pos[1], point.pos[2]];
+    open_dialog_inner(host, pos, point.dim.clone(), Some((point.name.clone(), point.color)));
+}
+
+fn open_dialog_inner(
+    host: &dyn ClientHost,
+    pos: [f64; 3],
+    dim: String,
+    editing: Option<(String, u32)>,
+) {
     let screen = *lock(&LAST_SCREEN);
     if screen[0] <= 0.0 {
         return;
@@ -2133,21 +2402,34 @@ fn open_dialog(host: &dyn ClientHost, pos: [f64; 3], dim: String) {
     let save = widgets.add_button(Button::new(save_rect, Text::literal("保存")));
     let cancel = widgets.add_button(Button::new(cancel_rect, Text::literal("取消")));
     if let Some(field_ref) = widgets.text_field_mut(field) {
-        field_ref.set_value(&format!("标点 {}", waypoints::count() + 1));
+        if let Some((old_name, _)) = &editing {
+            field_ref.set_value(old_name);
+        } else {
+            field_ref.set_value(&format!("标点 {}", waypoints::count() + 1));
+        }
     }
     if let Some(field_ref) = widgets.text_field_mut(y_field) {
         field_ref.set_value(&format!("{}", pos[1].floor() as i32));
     }
     widgets.set_focus(host, Some(field));
+    let color = if let Some((_, old_color)) = &editing {
+        waypoints::COLORS
+            .iter()
+            .position(|c| *c == *old_color)
+            .unwrap_or_else(|| waypoints::next_color())
+    } else {
+        waypoints::next_color()
+    };
     lock(&STATE).dialog = Some(Dialog {
         widgets,
         field,
         y_field,
         save,
         cancel,
-        color: waypoints::next_color(),
+        color,
         pos,
         dim,
+        editing: editing.map(|(old_name, _)| old_name),
     });
 }
 
@@ -2161,7 +2443,10 @@ fn commit_dialog(host: &dyn ClientHost) {
         .map(|field| field.value().trim().to_string())
         .unwrap_or_default();
     let name = if typed.is_empty() {
-        format!("标点 {}", waypoints::count() + 1)
+        dialog
+            .editing
+            .clone()
+            .unwrap_or_else(|| format!("标点 {}", waypoints::count() + 1))
     } else {
         typed
     };
@@ -2177,11 +2462,17 @@ fn commit_dialog(host: &dyn ClientHost) {
         .unwrap_or(dialog.pos[1].floor() as i32);
     let color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
     let pos = [dialog.pos[0], y as f64, dialog.pos[2]];
-    if let Some(saved) = waypoints::add_named(host, &name, pos, color, &dialog.dim) {
+    let saved = if let Some(old) = dialog.editing.as_deref() {
+        waypoints::update(host, old, &name, pos, color, &dialog.dim)
+    } else {
+        waypoints::add_named(host, &name, pos, color, &dialog.dim)
+    };
+    if let Some(saved) = saved {
         let mut st = lock(&STATE);
         let clock = st.frames;
         st.selected = Some(saved);
-        st.notice = Some(("标点已保存".to_string(), clock));
+        let text = if dialog.editing.is_some() { "标点已更新" } else { "标点已保存" };
+        st.notice = Some((text.to_string(), clock));
     }
 }
 
@@ -2280,7 +2571,8 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
     // 菜单挂在"正在看的那一维"上：在 Nether 页右键，建的就是下界路点。
     let (dim, mode, layer_y) = {
         let st = lock(&STATE);
-        (st.current.clone(), st.layer_mode, st.layer_y)
+        let dim = view_dim_of(&st);
+        (dim, st.layer_mode, st.layer_y)
     };
     let mut world = world_at(point, &dim);
     // 这一格的顶面高度（地表层和切片层都记着），传送和建标点都拿它当默认 Y。
@@ -2418,6 +2710,12 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
                     }
                     None => say("这个标点已经不在了"),
                 }
+            }
+        }
+        5 => {
+            // 0.12.0：编辑标点（改名 / 改 Y / 换色 / 换维度）。
+            if let Some(name) = menu.waypoint {
+                open_edit_dialog(host, &name);
             }
         }
         _ => {
@@ -2621,12 +2919,64 @@ pub(crate) fn mouse_pressed(
         return Flow::Cancel;
     }
     if hit(side[2], point) {
+        switch_tab(host, 0);
         let dim = lock(&STATE).current.clone();
         if let Some(cache) = lock(&STATE).caches.get_mut(&dim) {
+            if let Some(camera) = host.camera() {
+                cache.center_x = camera.position[0];
+                cache.center_z = camera.position[2];
+            }
             cache.follow = true;
-            cache.seeded = false;
+            cache.seeded = true;
         }
         say("已回到玩家");
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    // 0.12.0：顶部四页标签。
+    for (index, rect) in tab_rects(screen).iter().enumerate() {
+        if hit(*rect, point) {
+            switch_tab(host, index as u8);
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+    }
+    // 0.12.0：右上缩小 / 放大 / 区块网格。
+    let zoom = zoom_rects(screen);
+    if hit(zoom[0], point) {
+        let mut st = lock(&STATE);
+        zoom_current(&mut st, screen, Some(point), 1.25);
+        drop(st);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(zoom[1], point) {
+        let mut st = lock(&STATE);
+        zoom_current(&mut st, screen, Some(point), 0.8);
+        drop(st);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(grid_rect(screen), point) {
+        let mut st = lock(&STATE);
+        st.grid = !st.grid;
+        drop(st);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    // 0.12.0：洞穴模式开关与 Y 层 ±8。
+    if hit(layer_toggle_rect(), point) {
+        toggle_layer(host);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(layer_minus_rect(), point) {
+        step_layer(-8);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(layer_plus_rect(), point) {
+        step_layer(8);
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -2749,7 +3099,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
         let dz = (event.screen.mouse[1] - from[1]) as f64;
         let moved = was_moved || dx.abs() + dz.abs() > 2.0;
         if moved {
-            let dim = st.current.clone();
+            let dim = view_dim_of(&st);
             if let Some(cache) = st.caches.get_mut(&dim) {
                 let scale = cache.scale.max(0.01);
                 // 屏幕往右拖 → 中心往西移。乘 scale 让地图跟手刚好一个像素一个像素。
@@ -2774,7 +3124,25 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if lock(&STATE).dialog.is_some() {
         return Flow::Continue;
     }
-    // 0.6.2：滚轮缩放去掉了，比例固定。滚轮在这里吃掉，别让它去拉背后的视角。
+    // 0.12.0：滚轮自由缩放（以鼠标位置为锚点；跟随玩家时以玩家为中心）。
+    let amount = (event.scroll[1] as f64).clamp(-5.0, 5.0);
+    if amount.abs() > 1e-6 {
+        let screen = [event.screen.rect[2], event.screen.rect[3]];
+        let point = event.screen.mouse;
+        let area = map_rect(screen);
+        let factor = 1.2_f64.powf(-amount);
+        let mut st = lock(&STATE);
+        let dim = view_dim_of(&st);
+        let anchor = if hit(area, point) {
+            Some(point)
+        } else {
+            None
+        };
+        if let Some(cache) = st.caches.get_mut(&dim) {
+            let anchor = if cache.follow { None } else { anchor };
+            zoom_cache(cache, anchor, area, factor);
+        }
+    }
     event.cancelled = true;
     Flow::Cancel
 }
@@ -2808,6 +3176,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
             return Flow::Cancel;
         }
     }
+    let screen = *lock(&LAST_SCREEN);
     let mut handled = true;
     {
         let mut st = lock(&STATE);
@@ -2834,17 +3203,43 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 return Flow::Cancel;
             }
             "key.keyboard.l" => st.list_open = !st.list_open,
-            "key.keyboard.home" => {
-                if let Some(camera) = host.camera() {
-                    let dim = st.current.clone();
-                    let (x, z) = (camera.position[0], camera.position[2]);
-                    if let Some(cache) = st.caches.get_mut(&dim) {
-                        cache.center_x = x;
-                        cache.center_z = z;
-                        cache.follow = true;
-                    }
-                }
+            "key.keyboard.p" | "key.keyboard.home" => {
+                drop(st);
+                switch_tab(host, 0);
+                say("已回到玩家");
+                event.cancelled = true;
+                return Flow::Cancel;
             }
+            // 0.12.0：Xaero 风格快捷键。
+            "key.keyboard.g" => st.grid = !st.grid,
+            "key.keyboard.c" => {
+                drop(st);
+                toggle_layer(host);
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.equal" | "key.keyboard.keypad.add" => {
+                zoom_current(&mut st, screen, None, 0.8);
+            }
+            "key.keyboard.minus" | "key.keyboard.keypad.subtract" => {
+                zoom_current(&mut st, screen, None, 1.25);
+            }
+            "key.keyboard.right.bracket" | "key.keyboard.page.up" => {
+                drop(st);
+                step_layer(8);
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.left.bracket" | "key.keyboard.page.down" => {
+                drop(st);
+                step_layer(-8);
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.w" | "key.keyboard.up" => pan_current(&mut st, 0.0, -64.0),
+            "key.keyboard.s" | "key.keyboard.down" => pan_current(&mut st, 0.0, 64.0),
+            "key.keyboard.a" | "key.keyboard.left" => pan_current(&mut st, -64.0, 0.0),
+            "key.keyboard.d" | "key.keyboard.right" => pan_current(&mut st, 64.0, 0.0),
             _ => handled = false,
         }
     }
