@@ -99,8 +99,8 @@ impl Hooks for MinimapMod {
 
     /// 0.11.2：小地图覆盖层（外框、坐标、路点、拖动高亮）改挂这里——引擎刚画完小地图地形，
     /// 成就弹窗、按键显示和其他 HUD 都还没画，所以它们都在小地图上层，不会再从地形和边框中间穿过去。
-    /// 高优先级保证先把覆盖层画掉，同钩子的其它模组（如按键显示）随后画在上面。
-    #[listener(priority = 1000)]
+    /// 0.11.4：去掉 `priority = 1000` 属性，恢复默认监听注册（和 0.11.1 及按键显示模组同一套格式），
+    /// 避免部分客户端读不懂带优先级的 wasm 订阅记录而把整个模组拒载、导致小地图整块不显示。
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         hud::draw(host, event.draw);
     }

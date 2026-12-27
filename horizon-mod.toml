@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.11.3"
-description = "0.11.3：点标点可直接传送（标点菜单：传送/跨维度/删除）；修复地图传送落在空中摔死——按目标列真实高度落脚，跨维度和未加载区块先落地再修正。"
+version = "0.11.4"
+description = "0.11.4：修复 0.11.2/0.11.3 小地图整块不显示——去掉 render_gui_post 的 priority 订阅，恢复默认监听注册；保留白色玩家箭头、低图层顺序、标点传送与传送落点修正。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "360cff01b0baca82f015bd6d545e47180364f9feed58d7c1f9d3aa4caa54d71f7d0fdf3e6a173421443401db9f0ce468e16f23aad2139dd04e7a704c5ec8d6c5"
+sha512 = "4aa6bcd9d8582352efeb68570c2f0882414c058627baffa268388137adcb97495e22ba2feb25dded2a6600e2df04a4111383823d056d20d8e75d7141c378587c"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
