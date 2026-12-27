@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.11.7"
-description = "0.11.7：世界地图右上角关闭 / 标点列表 / 回到玩家三个原版按钮缩小为 34×22（点击热区同步缩小）；保留 0.11.6 的小地图同款玩家箭头图标与 0.11.5 的 2.21 新版 SDK 适配。"
+version = "0.11.8"
+description = "0.11.8：去掉小地图双指捏合缩放的 0.5..1.8 倍率限制和 32..256 像素额外夹取，玩家可自由捏合放大缩小（只受引擎自身 16..256 像素边界）；保留 0.11.7 缩小按钮、0.11.6 玩家箭头图标与 0.11.5 新版 SDK 适配。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "82d7e83dfc36f2db3cecb34427ec8fe781172a1756dda22be3aaf98cc8c60bc6b83f686db27de9cee970444aebc33e651029b2a14ad46ea82c872b8a0f96bae8"
+sha512 = "097faf12f691689036520be905eaeeef56c17306ae2dbfff9a4b7113f0fb60560d243f89ec9f3f3c94bccd0122015c2e0854480f8b3c2c3534a38fe6256cfb03"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
