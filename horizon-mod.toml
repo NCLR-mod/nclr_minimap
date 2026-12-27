@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.11.6"
-description = "0.11.6：全屏世界地图的玩家位置图标改为直接复用引擎小地图同款原版地图装饰贴图 map/decorations/player（8×8 像素，随视角旋转），不再自绘偏大的矢量箭头；保留 0.11.5 的新版 SDK 适配、白色小地图箭头、标点传送与传送落点修正。"
+version = "0.11.7"
+description = "0.11.7：世界地图右上角关闭 / 标点列表 / 回到玩家三个原版按钮缩小为 34×22（点击热区同步缩小）；保留 0.11.6 的小地图同款玩家箭头图标与 0.11.5 的 2.21 新版 SDK 适配。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "5cc0e5b43d7a7f15f339d49808628b3dfc8698e06e8f06e4bcae0833d546ed7165272ec4927955464c29e04c0143c62f861568986ea30a753eb5f4e45a800b02"
+sha512 = "82d7e83dfc36f2db3cecb34427ec8fe781172a1756dda22be3aaf98cc8c60bc6b83f686db27de9cee970444aebc33e651029b2a14ad46ea82c872b8a0f96bae8"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

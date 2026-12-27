@@ -598,11 +598,12 @@ fn bar_rect(screen: [f32; 2]) -> [f32; 4] {
 /// 右上角一竖列三个按钮：关闭、标点列表、回到玩家。
 /// 0.8.1 把放大 / 缩小挪到右下角（见 `zoom_rects`），这里只留这三个。
 fn side_rects(screen: [f32; 2]) -> [[f32; 4]; 3] {
-    const W: f32 = 46.0;
-    const H: f32 = 30.0;
-    const GAP: f32 = 6.0;
-    let x = (screen[0] - W - 10.0).max(0.0);
-    let y = map_rect(screen)[1] + 10.0;
+    // 0.11.7：按钮缩小到 34×22（原来 46×30 在手机上太占地图画面），仍用原版 widget_button。
+    const W: f32 = 34.0;
+    const H: f32 = 22.0;
+    const GAP: f32 = 4.0;
+    let x = (screen[0] - W - 8.0).max(0.0);
+    let y = map_rect(screen)[1] + 8.0;
     let mut out = [[0.0; 4]; 3];
     let mut i = 0;
     while i < 3 {
