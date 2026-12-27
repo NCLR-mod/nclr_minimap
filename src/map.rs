@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
     BlockState, BlockStates, ClientHost, DrawContext, Flow, GuiDraw, Heightmap, HostBlockStates,
@@ -1908,36 +1909,28 @@ fn bubble(draw: &mut dyn DrawContext, x: f32, y: f32, text: &str, color: u32) {
     draw.text(text, [bx + 7.0, by + 4.0], color, false);
 }
 
-/// 0.11.2：全屏地图上的玩家位置标记——和小地图里引擎画的白色箭头同款
-/// （黑描边 + 白填充的尖头带尾凹口），按视角朝向旋转（地图上北下南、左西右东）。
+/// 0.11.6：全屏地图上的玩家位置标记直接复用引擎小地图那张原版地图装饰贴图
+/// `map/decorations/player`（8×8 GUI 像素，小地图中心箭头就是它），按视角朝向旋转
+/// （地图上北下南、左西右东）。不再自绘 18px 的大号矢量箭头。
 fn player_marker(draw: &mut dyn DrawContext, x: f32, y: f32, yaw: f32) {
-    let rad = yaw.to_radians();
-    let (fx, fy) = (-rad.sin(), rad.cos());
-    let (rx, ry) = (-fy, fx);
-    let point = |ahead: f32, right: f32| -> [f32; 2] {
-        [x + fx * ahead + rx * right, y + fy * ahead + ry * right]
-    };
-    const OUTLINE: u32 = 0xFF_10_10_10;
-    const FILL: u32 = 0xFF_FF_FF_FF;
-    // 先画放大一圈的黑色描边，再画白色内芯（尖头 → 右翼 → 尾凹口 → 左翼）。
-    draw.quad(
-        [
-            point(10.0, 0.0),
-            point(-7.4, 8.2),
-            point(-2.1, 0.0),
-            point(-7.4, -8.2),
-        ],
-        OUTLINE,
-    );
-    draw.quad(
-        [
-            point(7.6, 0.0),
-            point(-5.6, 6.2),
-            point(-1.6, 0.0),
-            point(-5.6, -6.2),
-        ],
-        FILL,
-    );
+    let draws = [
+        GuiDraw::Push(vec![
+            PoseOp::Translate(x, y),
+            PoseOp::Rotate(yaw.to_radians()),
+        ]),
+        GuiDraw::Sprite {
+            sprite: std::borrow::Cow::Borrowed("map/decorations/player"),
+            x: -4,
+            y: -4,
+            w: 8,
+            h: 8,
+            region: None,
+            color: 0xFFFF_FFFF,
+            blend: Blend::Textured,
+        },
+        GuiDraw::Pop,
+    ];
+    let _ = draw.gui_paint(&draws);
 }
 
 fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {

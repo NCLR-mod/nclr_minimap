@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.11.5"
-description = "0.11.5：按 NCLR 2.20/2.21 新版 SDK 重编适配，修复 0.11.4 在 2.21 上被旧版兼容层以旧 ABI 加载、钩子字符串解码 UTF-8 失败导致整个模组停摆、小地图整块不显示的问题；保留默认监听低图层、白色玩家箭头、标点传送与传送落点修正。"
+version = "0.11.6"
+description = "0.11.6：全屏世界地图的玩家位置图标改为直接复用引擎小地图同款原版地图装饰贴图 map/decorations/player（8×8 像素，随视角旋转），不再自绘偏大的矢量箭头；保留 0.11.5 的新版 SDK 适配、白色小地图箭头、标点传送与传送落点修正。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "b52bc4216b9c22a9ca65aa6b70fc2a20001663cf66c636df2991c0fa180bdaddb0638915f113d20ae2cd3896645c33f6cebb6a1a917729936b4a1a28de940d83"
+sha512 = "5cc0e5b43d7a7f15f339d49808628b3dfc8698e06e8f06e4bcae0833d546ed7165272ec4927955464c29e04c0143c62f861568986ea30a753eb5f4e45a800b02"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
