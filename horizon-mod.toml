@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.11.4"
-description = "0.11.4：修复 0.11.2/0.11.3 小地图整块不显示——去掉 render_gui_post 的 priority 订阅，恢复默认监听注册；保留白色玩家箭头、低图层顺序、标点传送与传送落点修正。"
+version = "0.11.5"
+description = "0.11.5：按 NCLR 2.20/2.21 新版 SDK 重编适配，修复 0.11.4 在 2.21 上被旧版兼容层以旧 ABI 加载、钩子字符串解码 UTF-8 失败导致整个模组停摆、小地图整块不显示的问题；保留默认监听低图层、白色玩家箭头、标点传送与传送落点修正。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "4aa6bcd9d8582352efeb68570c2f0882414c058627baffa268388137adcb97495e22ba2feb25dded2a6600e2df04a4111383823d056d20d8e75d7141c378587c"
+sha512 = "b52bc4216b9c22a9ca65aa6b70fc2a20001663cf66c636df2991c0fa180bdaddb0638915f113d20ae2cd3896645c33f6cebb6a1a917729936b4a1a28de940d83"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

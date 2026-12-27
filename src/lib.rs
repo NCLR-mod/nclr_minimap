@@ -52,9 +52,8 @@ impl Hooks for MinimapMod {
         // 命令先存在 map 里，在这里用 `&mut` 发出去——等同玩家自己敲 `/tp`。
         if let Some(line) = map::take_teleport() {
             if host.send_chat(&line).is_err() {
-                // 发不出去（聊天被拦）：退一步把命令放进剪贴板。
-                let _ = host.set_clipboard_text(&line);
-                let _ = host.chat_line(mod_api::Text::literal("传送没发出去，命令已复制到剪贴板"));
+                // 发不出去（聊天被拦）：提示发送失败（WASM 端没有剪贴板接口）。
+                let _ = host.chat_line(mod_api::Text::literal("传送指令发送失败"));
             }
         }
         // 0.10.0：角落地形交给引擎 minimap hook，不再由模组逐列采样。
