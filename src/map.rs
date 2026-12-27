@@ -1,0 +1,2912 @@
+//! 全屏世界地图（v0.5.0）。
+//!
+//! 版面照 Horizon 的 `minimap_worldmap_waypoints_reworked` 做：
+//!
+//! ```text
+//! ┌────────┬──────────┬────────┬──────┐   ← 四页标签，选中的一页发绿
+//! │ 玩家   │ 主世界   │ 下界   │ 末地 │
+//! ├────────┴──────────┴────────┴──────┤
+//! │ X-Z-        Z-        X+Z-        │   ← 八向方位标
+//! │                                   │
+//! │        地形（只画采到过的列）      │   ← 没采到的地方露出压暗的世界
+//! │  X-          ⊕ 玩家         X+    │
+//! │                                   │
+//! │ X-Z+       Z+        X+Z+         │
+//! ├───────────────────────────────────┤
+//! │ 主世界: X .. Y .. Z ..  下界: X .. Z ..  │
+//! │ ❖ 风蚀山地                                   │
+//! └───────────────────────────────────┘
+//! ```
+//!
+//! 地形还是 Xaero 那套：`client_surface_heights(WorldSurface)` 拿顶面，往下三格找第一个
+//! `map_color` 非 0 的方块，读原版 62 色地图色表，北/西邻列高差 + 列坐标哈希做明暗。
+//!
+//! 0.5.0 解决三件事：
+//!
+//! 1. **不再一拖就重采**：采样点钉在世界坐标的整数倍上（网格下标 × 间距），平移时
+//!    只有新露出来的边缘是缺的。0.4.0 的采样点跟着视野中心走，手指一拖整屏的采样点
+//!    都变了，等于每拖一下重新采一遍。
+//! 2. **缩放不用重采**：每个采样间距一层缓存（`DimCache::levels`），缩小时直接从
+//!    细的那层推过来，一个宿主调用都不发；放大时才问宿主补细的。
+//! 3. **不再超时被杀**：引擎给每次 hook 100ms（`epoch deadline`），0.4.0 拖动时
+//!    每帧重排整屏队列 + 重画几万个矩形 + 问上千列，直接超预算把模组组停掉。
+//!    这一版队列只在视野挪了 1/4 屏时才重排、不排序（按圈往外生成），
+//!    明暗在写入时就算好（画的时候只查一次表），每帧的宿主调用有硬上限。
+//!
+//! 0.4.0 的性能改动都保留：负缓存（探过没东西的列不再每帧重问）、地图色按方块状态
+//! 记忆、地形批次缓存 + 同行同色合并、进度百分比。
+//!
+//! 三个维度各有一份缓存（换维度不清）：当前维度继续采样，另外两个维度显示上一次的记录，
+//! 所以在下界也能看见主世界的图，跟原 mod 一样。
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
+use mod_api::{
+    BlockState, BlockStates, ClientHost, DrawContext, Flow, GuiDraw, Heightmap, HostBlockStates,
+    LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
+};
+
+use crate::cfg;
+use crate::waypoints;
+
+/// 本模组那张屏幕的 id。`host.mod_screen()` 报的就是它。
+pub(crate) const MAP_SCREEN: &str = "nclr_minimap:map";
+
+/// 一帧最多补几列（要过宿主边界的）。
+///
+/// 0.6.1：448 → 128。0.6.0 的日志里，第 227 行是
+/// `wasm mod libnclr_minimap.so stopped its group: ... epoch deadline: the call ran past
+/// its budget of 100 ticks (about 100 ms)`，后面跟 wasm trap: interrupt ——
+/// 就是"世界地图加载更大区域"时一帧问了太多列（448 列 × 每列最多 3 次 block_state
+/// ≈ 一千八百次宿主调用），把引擎给的 100ms 一次性吃穿，整个模组组被停掉。
+/// 除了把这个数字降下来，下面还加了按时间分批（`SCAN_CHUNK` / `SCAN_MS`）兜底。
+/// 0.8.2：256 → 128。0.8.1 的日志里又在拖动地图时撞穿了同一条 100ms 线，
+/// 一帧问的列数直接减半。
+const SCAN_PER_FRAME: usize = 128;
+/// 一帧最多从别的层就地推多少格（纯本地查表，很便宜）。
+const LOCAL_PER_FRAME: usize = 512;
+/// 队列重排的那一帧少问宿主一点，别把 100ms 的预算吃满。
+const SCAN_ON_REBUILD: usize = 32;
+/// 问宿主时一批多少列：批与批之间看一次 `host.millis()`，超时就把剩下的留到下一帧。
+const SCAN_CHUNK: usize = 16;
+/// 一帧里问宿主最多花多少毫秒。引擎只给 100ms，这里只用 5ms
+/// （0.8.2 从 8 降回来：拖动时还要留预算给重排和贴图，铺满慢一点没关系）。
+const SCAN_MS: u64 = 5;
+/// 区块没加载的列：每这么多帧再试一批。
+const RETRY_EVERY: u64 = 20;
+/// 每次试多少列。
+const RETRY_PER_ROUND: usize = 32;
+/// `missing` 最多记多少列（超了就不记了，等视野变了重新排队）。
+const MISSING_CAP: usize = 20_000;
+/// 加载中，地形批次最多隔这么多帧重排一次。
+const TERRAIN_REFRESH: u64 = 6;
+/// 一层最多存多少格（超了整层作废重来，免得 wasm 内存越用越大）。
+/// 0.7.1：8 万 → 26 万，跟上 15 万格一屏 + 走动留下的余量。
+const MAX_CELLS_PER_LEVEL: usize = 180_000;
+/// 一个维度最多留几层（不同缩放 / 不同 Y 层）。超了按"最久没用"淘汰。
+/// 0.6.4：4 → 2（现在不能缩放、也没有 Y 层切片，两层够用了）。
+const MAX_LEVELS: usize = 4;
+/// 一次生物点扫描最多看多少个实体（实体多的地方不限会超时）。
+const MARKER_SCAN_CAP: usize = 256;
+/// 一列最多往下探几格找第一个有颜色的方块（地表）。
+const PROBE: i32 = 3;
+/// 有天花板的维度（下界）：从玩家脚上皮往上几格开始往下扫。
+const CAVE_ABOVE: i32 = 3;
+/// 有天花板的维度：往下最多扫多少格。扫不到就留空（洞穴里本来就是黑的）。
+const CAVE_DEPTH: i32 = 12;
+/// 洞穴带的高度挪了多少格才把"探空"的格子作废重探。
+const CAVE_SHIFT: i32 = 4;
+/// Y 层的可调范围（主世界 -64..320，下界 0..128，末地 0..256）。
+const MIN_LAYER_Y: i32 = -64;
+const MAX_LAYER_Y: i32 = 320;
+/// 一屏最多画多少个格子：屏幕越大格子越粗。
+/// 0.7.1：3.6 万 → 15 万。3.6 万时一格是 6 GUI 像素，15 万时一格 3 像素，
+/// 一屏铺 398×278 ≈ 11 万格，同样的覆盖范围里地形细节再翻一倍（0.6.x 的四倍）。
+/// 填充仍然按 SCAN_MS 分批走，一帧只花十几毫秒，铺满大约十秒。
+const MAX_CELLS: f32 = 150_000.0;
+/// 一个 GUI 像素盖几个方块。0.10.1 起全屏世界地图固定比例，只保留拖动平移。
+const DEFAULT_SCALE: f64 = 1.0;
+
+const TEXT: u32 = 0xFFFF_FFFF;
+const TEXT_DIM: u32 = 0xFFB8_C0C8;
+const GOLD: u32 = 0xFFFF_D24A;
+const LAVENDER: u32 = 0xFFC9_A7FF;
+const LOD_RED: u32 = 0xFFE0_3232;
+
+const BAR_BG: u32 = 0xE6_0B_0F_12;
+const PANEL_BG: u32 = 0xF0_14_1A_20;
+const PANEL_LINE: u32 = 0xFF_39_46_5A;
+const MENU_BG: u32 = 0xF2_1B_22_2B;
+
+/// 右键菜单的条目（0.6.0：去掉两项复制，新增"创建标点"）。
+const MENU_ITEMS: [&str; 4] = [
+    "区块与区域信息",
+    "创建标点",
+    "传送到对应维度",
+    "传送到这里",
+];
+const MENU_ACTIONS: [u8; 4] = [0, 1, 2, 3];
+
+/// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——终于能直接传送到标点。
+const MENU_ITEMS_WAYPOINT: [&str; 3] = ["传送到这里", "传送到对应维度", "删除标点"];
+const MENU_ACTIONS_WAYPOINT: [u8; 3] = [3, 2, 4];
+
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    /// 有颜色的那一格的高度。
+    y: i32,
+    /// 顶面高度。
+    top: i32,
+    /// 地图色；0 = 探过但这几格没有能画的颜色（负缓存，别再问了）。
+    color: u32,
+    /// 已经算好明暗的最终颜色：画的时候直接用，不用每帧再查两次邻格。
+    shaded: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Marker {
+    x: f64,
+    z: f64,
+    color: u32,
+}
+
+/// 一个采样间距（几格采一列）下的缓存。
+///
+/// 格子键是**网格下标**，世界坐标 = 下标 × 间距。采样点钉在世界坐标的整数倍上，
+/// 所以平移地图不会让已经采过的列失效——0.4.0 的采样点跟着视野中心走，
+/// 手指一拖整屏的采样点全变了，等于每拖一下都要重新采一遍。
+struct Level {
+    cells: HashMap<(i32, i32), Cell>,
+    /// 还没采的网格点，由近到远（一圈一圈往外排，不排序）。
+    pending: Vec<(i32, i32)>,
+    /// `pending` 读到哪了。
+    cursor: usize,
+    /// 队列是按哪个视野排的。
+    built_cx: f64,
+    built_cz: f64,
+    built_cols: i32,
+    built_rows: i32,
+    built_step: f64,
+    built_q: i32,
+    /// 探过但区块还没加载的网格点：隔一阵再试。
+    missing: HashSet<(i32, i32)>,
+    /// `missing` 是在玩家站在哪儿的时候记的；走远了就作废重问。
+    missing_at: [f64; 2],
+    /// 最后一次被用到是第几帧（层数超了按它淘汰）。
+    used: u64,
+    /// 洞穴带采样用的"玩家高度"（换高度换了一截就得把探空的格子重来）。
+    band_y: i32,
+    /// 上次重排队列是第几帧（0.8.2：拖动时用它限流，别每一帧都重排）。
+    repack: u64,
+}
+
+impl Level {
+    fn new() -> Self {
+        Self {
+            cells: HashMap::new(),
+            pending: Vec::new(),
+            cursor: 0,
+            built_cx: 0.0,
+            built_cz: 0.0,
+            built_cols: -1,
+            built_rows: -1,
+            built_step: 0.0,
+            built_q: -1,
+            missing: HashSet::new(),
+            missing_at: [f64::MIN; 2],
+            used: 0,
+            band_y: i32::MIN,
+            repack: 0,
+        }
+    }
+
+    /// 洞穴带跟着人上下走：人换了高度，之前"这几格是空气"的结论只对旧高度成立，
+    /// 全部丢掉重探（有颜色的格子照旧留着，明暗也不动）。丢掉过就返回 true，队列要重排。
+    fn shift_band(&mut self, band: i32) -> bool {
+        if (band - self.band_y).abs() < CAVE_SHIFT {
+            return false;
+        }
+        self.band_y = band;
+        let before = self.cells.len();
+        self.cells.retain(|_, cell| cell.color != 0);
+        before != self.cells.len()
+    }
+
+    /// 队里还剩多少列没采。
+    fn remaining(&self) -> usize {
+        self.pending.len().saturating_sub(self.cursor)
+    }
+
+    /// 整个作废（格子太多时用）：下次按当前视野重排。
+    fn clear(&mut self) {
+        self.cells.clear();
+        self.pending.clear();
+        self.cursor = 0;
+        self.missing.clear();
+        self.built_cols = -1;
+        self.built_rows = -1;
+        self.built_q = -1;
+    }
+}
+
+/// 缓存层的键：采样间距 + 看哪一层（0 = 地表，1 = Y 层切片）+ 层高。
+type LevelKey = (i32, u8, i32);
+
+/// 一个维度的地图缓存：每个（采样间距, 层级）一份，缩放和换层都不用重新采。
+struct DimCache {
+    /// 缓存层。
+    levels: HashMap<LevelKey, Level>,
+    /// 当前视野用的采样间距（画和算坐标都按它）。
+    q: i32,
+    center_x: f64,
+    center_z: f64,
+    /// 一个 GUI 像素盖几个方块。
+    scale: f64,
+    /// 有没有把中心放到过玩家脚下。
+    seeded: bool,
+    /// 跟着玩家走（0.8.0：手指拖过地图就固定在这里，按 P 或回中才重新跟随）。
+    follow: bool,
+}
+
+impl DimCache {
+    fn new() -> Self {
+        Self {
+            levels: HashMap::new(),
+            q: 1,
+            center_x: 0.0,
+            center_z: 0.0,
+            scale: DEFAULT_SCALE,
+            seeded: false,
+            follow: true,
+        }
+    }
+
+    /// 取（或建）某一层的缓存；层数超了就丢掉最久没用的那一层。
+    fn level_mut(&mut self, key: LevelKey, frame: u64) -> &mut Level {
+        if !self.levels.contains_key(&key) && self.levels.len() >= MAX_LEVELS {
+            let victim = self
+                .levels
+                .iter()
+                .min_by_key(|(_, level)| level.used)
+                .map(|(other, _)| *other);
+            if let Some(victim) = victim {
+                self.levels.remove(&victim);
+            }
+        }
+        let level = self.levels.entry(key).or_insert_with(Level::new);
+        level.used = frame;
+        level
+    }
+}
+
+/// 世界坐标 → 网格下标（采样点在间距的整数倍上）。
+fn grid(x: f64, q: i32) -> i32 {
+    (x / q as f64).round() as i32
+}
+
+/// 画好的地形批次：视野和缓存没变就直接复用，不再每帧重排几万个矩形。
+struct Terrain {
+    batch: Vec<GuiDraw>,
+    dim: String,
+    /// 画这份批次时的视野：中心 x/z、步长、列数、行数、格子边长、地图区矩形、采样间距、层级、层高。
+    key: [i64; 13],
+    /// 形状（不含中心）：缩放、列行数、格子边长、地图区、层级、层高，
+    /// 最后一位是"拖动中的半分辨率"。形状一样就能整体平移，不用重排。
+    shape: [i64; 12],
+    /// 这份批次是按哪个世界中心画的（平移的基准）。
+    orig: [f64; 2],
+    /// 已经整体平移了多少像素（相对 `orig`）。
+    shift: [i32; 2],
+    /// 这一屏实际画出了多少格（给"还没有地图"提示用）。
+    filled: usize,
+    /// 画的时候缓存里有多少格。
+    cells: usize,
+    /// 第几帧画的。
+    built: u64,
+}
+
+impl Terrain {
+    fn new() -> Self {
+        Self {
+            batch: Vec::new(),
+            dim: String::new(),
+            key: [i64::MIN; 13],
+            shape: [i64::MIN; 12],
+            orig: [0.0, 0.0],
+            shift: [0, 0],
+            filled: 0,
+            cells: 0,
+            built: 0,
+        }
+    }
+}
+
+/// 按下时记一笔记号：`moved` 为假就是轻点，抬起时开右键菜单。
+/// 0.6.3 起不再记中心点/维度了——地图不能拖，永远跟着玩家。
+struct Drag {
+    from: [f32; 2],
+    moved: bool,
+}
+
+struct Menu {
+    world: [i32; 3],
+    /// 真要传送时用的 Y：Y 层模式下点到空洞就落在这一层，点到实心就落到地表。
+    tp_y: i32,
+    point: [f32; 2],
+    dim: String,
+    biome: String,
+    /// 从已有标点弹出来的菜单：存标点名字（菜单条目和动作不一样）。
+    waypoint: Option<String>,
+    /// `tp_y` 是不是可靠的落脚高度（区块已加载算出来的 / 标点自己存的）。
+    /// 不可靠时传送到目标维度后等区块加载完再修正落脚点。
+    y_known: bool,
+}
+
+struct Dialog {
+    widgets: Widgets,
+    field: WidgetId,
+    /// Y 层级输入框（0.6.0 新增）。
+    y_field: WidgetId,
+    save: WidgetId,
+    cancel: WidgetId,
+    color: usize,
+    pos: [f64; 3],
+    dim: String,
+}
+
+struct Info {
+    pos: [i32; 3],
+    dim: String,
+    biome: String,
+}
+
+struct Maps {
+    caches: HashMap<String, DimCache>,
+    current: String,
+    selected: Option<String>,
+    drag: Option<Drag>,
+    frames: u64,
+    markers: Vec<Marker>,
+    menu: Option<Menu>,
+    dialog: Option<Dialog>,
+    info: Option<Info>,
+    list_open: bool,
+    /// 看哪一层：0 = 地表，1 = Y 层切片（看地下矿洞用）。
+    layer_mode: u8,
+    /// Y 层切片看的是哪一层。
+    layer_y: i32,
+    lod_blocks: f64,
+    lod_chunks: u64,
+    lod_age: u64,
+    notice: Option<(String, u64)>,
+    terrain: Terrain,
+}
+
+static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
+    Mutex::new(Maps {
+        caches: HashMap::new(),
+        current: String::new(),
+        selected: None,
+        drag: None,
+        frames: 0,
+        markers: Vec::new(),
+        menu: None,
+        dialog: None,
+        info: None,
+        list_open: false,
+        layer_mode: 0,
+        layer_y: 64,
+        lod_blocks: 256.0,
+        lod_chunks: 1024,
+        lod_age: 0,
+        notice: None,
+        terrain: Terrain::new(),
+    })
+});
+
+/// 方块状态 → 地图色：查一次就记住，同一种方块不再反复过宿主边界。
+static MAP_RGB: LazyLock<Mutex<HashMap<BlockState, u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 路点面板里每一行现在占的矩形（画完写、点时读）。
+static PANEL_ROWS: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
+/// 路点面板里每行右侧那个删除按钮的矩形（0.8.0：触屏没有 Delete 键，必须有个按钮）。
+static PANEL_DEL: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
+/// 地图上每颗路点徽标的矩形（点它选中）。
+static MARKS: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
+/// 右键菜单每一条现在占的矩形，右边是动作号。
+static MENU_HITS: Mutex<Vec<(u8, [f32; 4])>> = Mutex::new(Vec::new());
+/// 上一次绘制时的界面尺寸：菜单、对话框要按它排版。
+static LAST_SCREEN: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+
+/// 请求关掉这张屏幕：`client_tick_pre` 里真正去关。
+static CLOSE: AtomicBool = AtomicBool::new(false);
+
+/// 请求打开这张屏幕：0.10.3 起也走 `client_tick_pre`。
+///
+/// 0.10.1/0.10.2 是手指抬起时在 `touch_input` 钩子里直接 `mod_screen_open`，结果
+/// 一戳角落地图就崩。屏幕栈不能在输入分发的中途换（引擎那边正拿着原来的 `Screen::Playing`
+/// 往下走），跟关闭那条一样，必须回到 tick 里做。M 键那条一直是 tick 里开的，所以没出问题。
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// 待发的传送命令：输入钩子里只拿到 `&dyn ClientHost`（发不了聊天），
+/// 所以先存着，`lib.rs::client_tick_pre` 里用 `&mut dyn ClientHost` 发出去。
+static PENDING_TP: Mutex<Option<String>> = Mutex::new(None);
+
+/// 记一条要发的传送命令（下次 tick 发）。
+pub(crate) fn queue_teleport(line: String) {
+    *lock(&PENDING_TP) = Some(line);
+}
+
+/// 取走待发的传送命令。
+pub(crate) fn take_teleport() -> Option<String> {
+    lock(&PENDING_TP).take()
+}
+
+fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn is_open(host: &dyn ClientHost) -> bool {
+    host.mod_screen() == Some(MAP_SCREEN)
+}
+
+/// 请求打开：只记一笔，真正的 `mod_screen_open` 留到下一个 tick。
+pub(crate) fn request_open() {
+    OPEN.store(true, Ordering::Relaxed);
+}
+
+/// 打开：默认停在 Player 页（跟随玩家），清掉菜单和对话框。
+pub(crate) fn open(host: &mut dyn ClientHost) {
+    if !host.mod_screen_open(MAP_SCREEN) {
+        return;
+    }
+    let camera = host.camera();
+    let mut st = lock(&STATE);
+    st.frames = 0;
+    st.selected = None;
+    st.drag = None;
+    st.menu = None;
+    st.dialog = None;
+    st.info = None;
+    st.notice = None;
+    if let Some(camera) = camera {
+        let dim = camera.dimension.clone();
+        st.current = dim.clone();
+        let cache = st.caches.entry(dim).or_insert_with(DimCache::new);
+        // 0.8.5：拖到哪儿就看哪儿——重开地图也停在上次拖到的位置，
+        // 只有从来没拖过（或者刚按过「回到玩家」）才回到玩家脚下。
+        if cache.follow || !cache.seeded {
+            cache.center_x = camera.position[0];
+            cache.center_z = camera.position[2];
+        }
+        cache.seeded = true;
+    }
+}
+
+/// 请求关闭（按钮 / M / Esc）。
+pub(crate) fn request_close() {
+    CLOSE.store(true, Ordering::Relaxed);
+}
+
+/// 每 tick 收一次打开 / 关闭请求：换屏幕的动作只能在 `client_tick_pre` 里做。
+pub(crate) fn poll_close(host: &mut dyn ClientHost) {
+    // 打开：0.10.3 起触屏轻点只记请求，真正开屏幕放到这里。
+    if OPEN.swap(false, Ordering::Relaxed) && !CLOSE.load(Ordering::Relaxed) {
+        open(host);
+    }
+    if CLOSE.swap(false, Ordering::Relaxed) {
+        host.mod_screen_close(MAP_SCREEN);
+        let mut st = lock(&STATE);
+        st.frames = 0;
+        st.drag = None;
+        st.menu = None;
+        st.dialog = None;
+    }
+}
+
+/// 每 10 tick 刷一次地图上的生物点。
+pub(crate) fn scan_markers(host: &dyn ClientHost) {
+    let mut markers = Vec::new();
+    if let Some(player) = host.local_player() {
+        if let Some(level) = player.level(host) {
+            if let Some(entities) = level.all_entities(host) {
+                for entity in entities {
+                    if markers.len() >= MARKER_SCAN_CAP {
+                        break;
+                    }
+                    let Some(pos) = entity.position(host) else {
+                        continue;
+                    };
+                    let id = entity
+                        .kind(host)
+                        .map(|kind| kind.id(host))
+                        .unwrap_or_default();
+                    if id.contains("item")
+                        || id.contains("arrow")
+                        || id.contains("experience")
+                        || id.contains("area_effect")
+                        || id.contains("marker")
+                        || id.contains("painting")
+                    {
+                        continue;
+                    }
+                    let color = if id == "minecraft:player" {
+                        0xFFFF_D700
+                    } else if id.contains("zombie")
+                        || id.contains("skeleton")
+                        || id.contains("creeper")
+                        || id.contains("spider")
+                        || id.contains("witch")
+                        || id.contains("enderman")
+                        || id.contains("phantom")
+                        || id.contains("pillager")
+                        || id.contains("blaze")
+                        || id.contains("slime")
+                        || id.contains("guardian")
+                    {
+                        0xFFFF_5555
+                    } else {
+                        0xFF55_FF55
+                    };
+                    markers.push(Marker {
+                        x: pos[0],
+                        z: pos[2],
+                        color,
+                    });
+                }
+            }
+        }
+        if let (Some(camera), Some(death)) = (host.camera(), player.last_death_location(host)) {
+            if death.dimension().to_string() == camera.dimension {
+                let pos = death.pos();
+                markers.push(Marker {
+                    x: pos.x as f64 + 0.5,
+                    z: pos.z as f64 + 0.5,
+                    color: 0xFFFF_55FF,
+                });
+            }
+        }
+    }
+    lock(&STATE).markers = markers;
+}
+
+// ── 版面：全是屏幕尺寸的纯函数，画和点时用同一套 ──────────────────────
+
+fn bar_h(screen: [f32; 2]) -> f32 {
+    (screen[1] * 0.09).clamp(40.0, 80.0)
+}
+
+fn map_rect(screen: [f32; 2]) -> [f32; 4] {
+    // 0.6.2：顶部那排维度标签去掉，地图直接铺到屏幕最上面。
+    let bottom = bar_h(screen);
+    [0.0, 0.0, screen[0].max(1.0), (screen[1] - bottom).max(40.0)]
+}
+
+fn bar_rect(screen: [f32; 2]) -> [f32; 4] {
+    let h = bar_h(screen);
+    [0.0, screen[1] - h, screen[0].max(1.0), h]
+}
+
+/// 右上角一竖列三个按钮：关闭、标点列表、回到玩家。
+/// 0.8.1 把放大 / 缩小挪到右下角（见 `zoom_rects`），这里只留这三个。
+fn side_rects(screen: [f32; 2]) -> [[f32; 4]; 3] {
+    const W: f32 = 46.0;
+    const H: f32 = 30.0;
+    const GAP: f32 = 6.0;
+    let x = (screen[0] - W - 10.0).max(0.0);
+    let y = map_rect(screen)[1] + 10.0;
+    let mut out = [[0.0; 4]; 3];
+    let mut i = 0;
+    while i < 3 {
+        out[i] = [x, y + i as f32 * (H + GAP), W, H];
+        i += 1;
+    }
+    out
+}
+
+/// 左侧那列 Y 层按钮（0.6.0）：0.6.2 起整列去掉，界面和点击都不再用它。
+#[allow(dead_code)]
+fn layer_rects(screen: [f32; 2]) -> [[f32; 4]; 5] {
+    const BTN_H: f32 = 22.0;
+    const GAP: f32 = 4.0;
+    const BTN_W: f32 = 44.0;
+    let top = map_rect(screen)[1] + 30.0;
+    let mut out = [[0.0; 4]; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = [6.0, top + i as f32 * (BTN_H + GAP), BTN_W, BTN_H];
+        i += 1;
+    }
+    out
+}
+
+fn dialog_rect(screen: [f32; 2]) -> [f32; 4] {
+    let w = (screen[0] * 0.62).clamp(380.0, 640.0);
+    let h = 232.0_f32.min(screen[1] - 40.0);
+    [(screen[0] - w) * 0.5, (screen[1] - h) * 0.5, w, h]
+}
+
+fn swatch_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
+    let mut out = [[0.0; 4]; 8];
+    let y = dialog[1] + 132.0;
+    let mut i = 0;
+    while i < 8 {
+        out[i] = [dialog[0] + 18.0 + i as f32 * 34.0, y, 28.0, 28.0];
+        i += 1;
+    }
+    out
+}
+
+fn hit(rect: [f32; 4], point: [f32; 2]) -> bool {
+    point[0] >= rect[0]
+        && point[1] >= rect[1]
+        && point[0] <= rect[0] + rect[2]
+        && point[1] <= rect[1] + rect[3]
+}
+
+/// 面板里的行高，画和点都得一样。
+const ROW_H: f32 = 22.0;
+
+// 0.6.3：`tab_dim` / `tab_of_dim` 一起删了——没有页签，也没有拖动改视野，
+// 地图只画 `st.current` 这一维、并且永远以玩家为中心。
+
+fn dimension_name(dim: &str) -> &str {
+    match dim {
+        "minecraft:overworld" => "主世界",
+        "minecraft:the_nether" => "下界",
+        "minecraft:the_end" => "末地",
+        other => other,
+    }
+}
+
+/// 原版生物群系的中文名（按游戏里的常用译名）。没收录的走 `pretty_biome` 的英文回退。
+const BIOMES: [(&str, &str); 91] = [
+    ("ocean", "海洋"),
+    ("plains", "平原"),
+    ("sunflower_plains", "向日葵平原"),
+    ("snowy_plains", "雪原"),
+    ("snowy_tundra", "雪原"),
+    ("desert", "沙漠"),
+    ("desert_hills", "沙漠丘陵"),
+    ("badlands", "恶地"),
+    ("eroded_badlands", "侵蚀恶地"),
+    ("wooded_badlands", "疏林恶地"),
+    ("modified_badlands_plateau", "恶地高原"),
+    ("savanna", "热带草原"),
+    ("savanna_plateau", "热带草原高原"),
+    ("windswept_savanna", "风蚀热带草原"),
+    ("windswept_savanna_plateau", "风蚀热带草原高原"),
+    ("shattered_savanna", "破碎热带草原"),
+    ("shattered_savanna_plateau", "破碎热带草原高原"),
+    ("forest", "森林"),
+    ("flower_forest", "繁花森林"),
+    ("birch_forest", "桦木森林"),
+    ("old_growth_birch_forest", "原始桦木森林"),
+    ("birch_forest_hills", "桦木森林丘陵"),
+    ("dark_forest", "黑森林"),
+    ("wooded_hills", "森林丘陵"),
+    ("taiga", "针叶林"),
+    ("taiga_hills", "针叶林丘陵"),
+    ("snowy_taiga", "雪针叶林"),
+    ("snowy_taiga_hills", "雪针叶林丘陵"),
+    ("old_growth_pine_taiga", "原始松针叶林"),
+    ("old_growth_spruce_taiga", "原始云杉针叶林"),
+    ("giant_tree_taiga", "巨型针叶林"),
+    ("giant_tree_taiga_hills", "巨型针叶林丘陵"),
+    ("mountains", "山地"),
+    ("mountain_edge", "山地边缘"),
+    ("windswept_hills", "风蚀山地"),
+    ("windswept_forest", "风蚀森林"),
+    ("windswept_gravelly_hills", "风蚀砾石山地"),
+    ("modified_gravelly_mountains", "砾石山地"),
+    ("meadow", "草甸"),
+    ("grove", "树林"),
+    ("snowy_slopes", "雪山坡"),
+    ("jagged_peaks", "锯齿山峰"),
+    ("frozen_peaks", "冰封山峰"),
+    ("stony_peaks", "石质山峰"),
+    ("snowy_mountains", "雪山"),
+    ("jungle", "丛林"),
+    ("jungle_hills", "丛林丘陵"),
+    ("jungle_edge", "丛林边缘"),
+    ("modified_jungle", "繁茂丛林"),
+    ("modified_jungle_edge", "繁茂丛林边缘"),
+    ("sparse_jungle", "稀疏丛林"),
+    ("bamboo_jungle", "竹丛林"),
+    ("bamboo_jungle_hills", "竹丛林丘陵"),
+    ("mangrove_swamp", "红树沼泽"),
+    ("swamp", "沼泽"),
+    ("cherry_grove", "樱花树林"),
+    ("pale_garden", "苍白花园"),
+    ("mushroom_fields", "蘑菇地"),
+    ("mushroom_field_shore", "蘑菇地海岸"),
+    ("beach", "海滩"),
+    ("snowy_beach", "雪滩"),
+    ("stone_shore", "石岸"),
+    ("river", "河流"),
+    ("frozen_river", "冻河"),
+    ("ice_spikes", "冰刺之地"),
+    ("warm_ocean", "暖水海洋"),
+    ("lukewarm_ocean", "温水海洋"),
+    ("cold_ocean", "冷水海洋"),
+    ("frozen_ocean", "冻洋"),
+    ("deep_ocean", "深海"),
+    ("deep_warm_ocean", "暖水深海"),
+    ("deep_lukewarm_ocean", "温水深海"),
+    ("deep_cold_ocean", "冷水深海"),
+    ("deep_frozen_ocean", "冻深海"),
+    ("dripstone_caves", "钟乳石洞穴"),
+    ("lush_caves", "繁茂洞穴"),
+    ("deep_dark", "深暗之域"),
+    ("nether_wastes", "下界荒地"),
+    ("soul_sand_valley", "灵魂沙峡谷"),
+    ("crimson_forest", "绯红森林"),
+    ("warped_forest", "诡异森林"),
+    ("basalt_deltas", "玄武岩三角洲"),
+    ("the_end", "末地"),
+    ("end_highlands", "末地高地"),
+    ("end_midlands", "末地中部"),
+    ("end_barrens", "末地荒地"),
+    ("small_end_islands", "末地小型岛屿"),
+    ("the_void", "虚空"),
+    ("grove_hills", "树林丘陵"),
+    ("frozen_peaks_hills", "冰封山峰丘陵"),
+    ("legacy_frozen_ocean", "旧版冻洋"),
+];
+
+/// `minecraft:windswept_hills` → `风蚀山地`；没收录的 → `Windswept Hills`。
+fn pretty_biome(id: &str) -> String {
+    let name = id.rsplit(':').next().unwrap_or(id);
+    if let Some((_, zh)) = BIOMES.iter().find(|(key, _)| *key == name) {
+        return (*zh).to_string();
+    }
+    name.split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn biome_at(host: &dyn ClientHost, pos: [i32; 3]) -> String {
+    let Some(player) = host.local_player() else {
+        return "—".to_string();
+    };
+    let Some(level) = player.level(host) else {
+        return "—".to_string();
+    };
+    match level.client_biome(host, pos) {
+        Some(id) => pretty_biome(id.as_str()),
+        None => "—".to_string(),
+    }
+}
+
+/// 主世界 ↔ 下界的坐标换算（1:8），末地没有对应。
+fn destination(world: [i32; 3], dim: &str) -> Option<(i32, i32)> {
+    match dim {
+        "minecraft:overworld" => Some((world[0] / 8, world[2] / 8)),
+        "minecraft:the_nether" => Some((world[0] * 8, world[2] * 8)),
+        _ => None,
+    }
+}
+
+// ── 画 ───────────────────────────────────────────────────────────
+
+pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+    if !is_open(host) {
+        return;
+    }
+    let mouse = event.screen.mouse;
+    let draw = &mut *event.draw;
+    let screen = draw.size();
+    *lock(&LAST_SCREEN) = screen;
+    // 0.6.4：自检用。整帧（采样 + 贴图 + 文字）花了多少毫秒，直接写在屏幕左下角。
+    let t0 = host.millis();
+    let Some(camera) = host.camera() else {
+        return;
+    };
+    let cfg = cfg::cfg();
+    let area = map_rect(screen);
+    let [rx, ry, rw, rh] = area;
+    let mx = rx + rw * 0.5;
+    let my = ry + rh * 0.5;
+
+    let cam = camera.position;
+    let mut st = lock(&STATE);
+    if st.current != camera.dimension {
+        st.current = camera.dimension.clone();
+    }
+    // 0.6.3：只画当前维度、永远以玩家为中心。没有页签，也不能拖动看别处，
+    // 打开后看到的就是这一屏采过的地形。
+    let view_dim = st.current.clone();
+    let live = true;
+    {
+        let cache = st.caches.entry(view_dim.clone()).or_insert_with(DimCache::new);
+        // 0.8.0：拖过地图就停在拖动的位置（手指滑动看周围），没拖过才一直跟着玩家。
+        if cache.follow {
+            cache.center_x = cam[0];
+            cache.center_z = cam[2];
+        }
+        cache.seeded = true;
+    }
+    // 0.8.5：视角是跟着玩家（follow）还是被手指拖住看别处。
+    let following = st.caches.get(&view_dim).is_some_and(|cache| cache.follow);
+
+    // 格子粗细：一帧别超过 4.5 万个格子，小屏也至少 2 像素。
+    let cell = ((rw * rh / MAX_CELLS).sqrt())
+        .max(rh / 220.0)
+        .max(2.0)
+        .min(20.0)
+        .ceil();
+    let (scale, cx, cz) = {
+        let cache = st.caches.get(&view_dim).unwrap();
+        (cache.scale, cache.center_x, cache.center_z)
+    };
+    let step = (scale * cell as f64).max(1.0);
+    let cols = (rw / cell).ceil() as i32;
+    let rows = (rh / cell).ceil() as i32;
+    // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
+    let q = quantum(step);
+    let layer_key: LevelKey = (q, st.layer_mode, st.layer_y);
+
+    // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
+    let frame = st.frames;
+    // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
+    let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
+    let (remaining, total) = if live && cfg.map {
+        let player = host.local_player();
+        let level = player.as_ref().and_then(|player| player.level(host));
+        match level {
+            Some(level) => scan(
+                st.caches.get_mut(&view_dim).unwrap(),
+                host,
+                &level,
+                layer_key,
+                cam[0],
+                cam[1],
+                cam[2],
+                roofed(&view_dim),
+                cx,
+                cz,
+                step,
+                cols,
+                rows,
+                frame,
+                dragging,
+            ),
+            None => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+
+    // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
+    //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
+    let backdrop = if st.layer_mode == 0 {
+        0xB4_00_00_00
+    } else {
+        0xF2_0A_0C_10
+    };
+    draw.fill([0.0, 0.0, screen[0], screen[1]], backdrop);
+
+    // 3) 地形：一份批次缓存着，视野没变、缓存没长就原样再交一次；
+    //    重排时把同一行的同色格合并成一条，矩形数能少一大半。
+    let shape = [
+        (step * 1000.0) as i64,
+        cols as i64,
+        rows as i64,
+        cell as i64,
+        rx as i64,
+        ry as i64,
+        rw as i64,
+        rh as i64,
+        q as i64,
+        st.layer_mode as i64,
+        st.layer_y as i64,
+        // 0.8.6：拖动中是半分辨率批次，跟静态批次分开缓存，松手后会重建全精度那份。
+        if dragging { 1 } else { 0 },
+    ];
+    let key = [
+        cx as i64,
+        cz as i64,
+        shape[0],
+        shape[1],
+        shape[2],
+        shape[3],
+        shape[4],
+        shape[5],
+        shape[6],
+        shape[7],
+        shape[8],
+        shape[9],
+        shape[10],
+    ];
+    let (filled, lod_blocks, lod_chunks) = {
+        let Maps {
+            caches,
+            terrain,
+            lod_age,
+            lod_blocks,
+            lod_chunks,
+            frames,
+            ..
+        } = &mut *st;
+        let cache = caches.get(&view_dim).unwrap();
+        let level = cache.levels.get(&layer_key);
+        let count = level.map_or(0, |level| level.cells.len());
+        let same_view = terrain.dim == view_dim && terrain.key == key;
+        // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
+        // 现成批次直接平移就够，一次拖动不再重排十几万格（这是 0.8.3 还在崩的原因）。
+        let same_shape = terrain.dim == view_dim && terrain.shape == shape;
+        let repacked_now = level.is_some_and(|level| level.repack == *frames);
+        let rebuild = if !same_shape {
+            // 形状变了（缩放/换层/换维度/进出拖动）：必须重画。重排和重建分两帧做，
+            // 别在同一帧里叠两件重活；拖动中那份是半分辨率，成本只有 1/4，可以每帧画。
+            if dragging {
+                true
+            } else {
+                !repacked_now || terrain.batch.is_empty()
+            }
+        } else if same_view && terrain.cells == count {
+            false
+        } else if dragging {
+            // 0.8.6：拖动中不再只平移（那样拖过原屏幕就是一片空白，很难受），
+            // 改成每 3 帧用半分辨率（隔一格取一次，格数 1/4）重画一次：
+            // 中间两帧还是纯平移，保证跟手；地形大约 20Hz 刷新，够看清走到哪了。
+            frames.wrapping_sub(terrain.built) >= 3
+        } else if terrain.key != key {
+            // 刚松手、中心变了但形状没变：一帧就补一次，别等 TERRAIN_REFRESH；
+            // 但这一帧要是刚重排过队列，就先交平移后的旧批次，重活别叠在一帧里。
+            !repacked_now || terrain.batch.is_empty()
+        } else {
+            // 还在加载：最多每 TERRAIN_REFRESH 帧重排一次，先把上一份交出去。
+            // 刚重排过队列的那一帧先不重建，单帧只留一件重活。
+            (!repacked_now || terrain.batch.is_empty())
+                && (remaining == 0 || frames.wrapping_sub(terrain.built) >= TERRAIN_REFRESH)
+        };
+        if rebuild {
+            // 0.8.4：复用上一份批次的缓冲区，别每两帧就重新分配一个几 MB 的 Vec。
+            let mut batch = std::mem::take(&mut terrain.batch);
+            batch.clear();
+            if batch.capacity() < (cols * rows) as usize / 3 {
+                batch.reserve((cols * rows) as usize / 3 - batch.capacity());
+            }
+            let mut filled = 0usize;
+            // 0.8.6：拖动中隔一格取样、一格画两格，成本降到 1/4。
+            let stride: i32 = if dragging { 2 } else { 1 };
+            if let Some(level) = level {
+                for row in (0..rows).step_by(stride as usize) {
+                    let wz = cz + (row as f64 - rows as f64 * 0.5) * step;
+                    let gz = grid(wz, q);
+                    let y0 = (ry + row as f32 * cell) as i32;
+                    let y1 = (ry + (row + stride).min(rows) as f32 * cell) as i32;
+                    let mut run: Option<(i32, u32)> = None;
+                    for col in (0..cols).step_by(stride as usize) {
+                        let wx = cx + (col as f64 - cols as f64 * 0.5) * step;
+                        let gx = grid(wx, q);
+                        // 明暗在写入时就算好了：这里每格只查一次表。
+                        let color = level.cells.get(&(gx, gz)).map_or(0, |found| found.shaded);
+                        if color != 0 {
+                            filled += 1;
+                        }
+                        match run {
+                            Some((_, open)) if open == color && color != 0 => {}
+                            _ => {
+                                if let Some((start, open)) = run {
+                                    batch.push(GuiDraw::Fill {
+                                        x0: (rx + start as f32 * cell) as i32,
+                                        y0,
+                                        x1: (rx + col as f32 * cell) as i32,
+                                        y1,
+                                        color: open,
+                                    });
+                                }
+                                run = if color != 0 { Some((col, color)) } else { None };
+                            }
+                        }
+                    }
+                    if let Some((start, open)) = run {
+                        batch.push(GuiDraw::Fill {
+                            x0: (rx + start as f32 * cell) as i32,
+                            y0,
+                            x1: (rx + cols as f32 * cell) as i32,
+                            y1,
+                            color: open,
+                        });
+                    }
+                }
+            }
+            terrain.batch = batch;
+            terrain.dim = view_dim.clone();
+            terrain.key = key;
+            terrain.shape = shape;
+            terrain.orig = [cx, cz];
+            terrain.shift = [0, 0];
+            terrain.filled = filled;
+            terrain.cells = count;
+            terrain.built = *frames;
+        } else if same_shape {
+            // 只是平移：把整份批次的坐标挪一下。合并后的矩形一般两万条上下，
+            // 纯加法，比重新扫十八万格便宜两个数量级，拖动也就跟得上手指。
+            let want_x = ((cx - terrain.orig[0]) / scale).round() as i32;
+            let want_y = ((cz - terrain.orig[1]) / scale).round() as i32;
+            let (dx, dy) = (want_x - terrain.shift[0], want_y - terrain.shift[1]);
+            if dx != 0 || dy != 0 {
+                for item in terrain.batch.iter_mut() {
+                    if let GuiDraw::Fill { x0, y0, x1, y1, .. } = item {
+                        *x0 += dx;
+                        *x1 += dx;
+                        *y0 += dy;
+                        *y1 += dy;
+                    }
+                }
+                terrain.shift = [want_x, want_y];
+            }
+        }
+        let filled = terrain.filled;
+        let (mut blocks, mut chunks) = (*lod_blocks, *lod_chunks);
+        if live && !dragging {
+            // 拖动中不数 LOD（要遍历整层十几万格），松手后自然补上。
+            *lod_age = lod_age.wrapping_add(1);
+            if *lod_age % 30 == 1 {
+                let (b, c) = match cache.levels.get(&layer_key) {
+                    Some(level) => lod(&level.cells, q, cam[0], cam[2]),
+                    None => (0.0, 0),
+                };
+                blocks = b;
+                chunks = c;
+            }
+        }
+        (filled, blocks, chunks)
+    };
+    if live {
+        st.lod_blocks = lod_blocks;
+        st.lod_chunks = lod_chunks;
+    }
+    if !st.terrain.batch.is_empty() {
+        let _ = draw.gui_paint(&st.terrain.batch);
+    }
+
+    // 4) 0.8.6：红圈（实际渲染 LOD 边界）和它的说明文字都去掉了——
+    //    看地图时它挡视线，也没人拿它做判断。LOD 数字不再计算（拖动时也不数了）。
+    // 还在采样：报个进度，别让人以为卡住了。
+    if remaining > 0 && total > 0 {
+        let done = total.saturating_sub(remaining);
+        let percent = (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0) as i32;
+        let label = format!("地图加载中 {}%", percent);
+        let lx = rx + 8.0;
+        draw.fill([lx - 6.0, ry + 26.0, draw.text_width(&label) + 12.0, 16.0], 0xA0_00_00_00);
+        draw.text(&label, [lx, ry + 30.0], 0xFF_FF_D24A, true);
+    }
+
+    // 5) 八向方位标。
+    draw_compass(draw, area);
+
+    // 6) 路点 + 生物点。
+    let points = if cfg.waypoints {
+        waypoints::in_dim(&view_dim)
+    } else {
+        Vec::new()
+    };
+    let selected = st.selected.clone();
+    let mut marks: Vec<(String, [f32; 4])> = Vec::new();
+    let mut bubbles: Vec<(String, [f32; 2], u32)> = Vec::new();
+    for point in &points {
+        let sx = mx + ((point.pos[0] - cx) / scale) as f32;
+        let sy = my + ((point.pos[2] - cz) / scale) as f32;
+        if sx < rx - 8.0 || sy < ry - 8.0 || sx > rx + rw + 8.0 || sy > ry + rh + 8.0 {
+            continue;
+        }
+        let picked = selected.as_deref() == Some(point.name.as_str());
+        // 0.8.0：标点上方竖一道渐隐的高亮光柱（原 mod 那种从地面往上打的光），
+        // 远处也能一眼看到；选中的那根更亮更高。
+        let column_h = if picked { 120.0_f32 } else { 84.0_f32 }.min(sy - ry - 4.0);
+        if column_h > 12.0 {
+            let rgb = point.color & 0x00FF_FFFF;
+            let top_y = sy - column_h;
+            draw.fill_gradient(
+                [sx - 3.0, top_y, 6.0, column_h],
+                rgb,
+                rgb | 0xB0_00_00_00,
+            );
+            draw.fill([sx - 5.0, sy - 6.0, 10.0, 6.0], rgb | 0x60_00_00_00);
+        }
+        waypoint_badge(draw, sx, sy, point.color, &point.name, picked);
+        marks.push((point.name.clone(), [sx - 8.0, sy - 8.0, 16.0, 16.0]));
+        if picked {
+            // 0.8.5：标点带上到玩家的水平距离，拖着地图看远处也知道「家还有多远」。
+            let dx = point.pos[0] - cam[0];
+            let dz = point.pos[2] - cam[2];
+            let dist = (dx * dx + dz * dz).sqrt().round() as i64;
+            bubbles.push((
+                format!(
+                    "{}  ({} {} {})  ·  {} 格",
+                    point.name,
+                    point.pos[0].floor() as i32,
+                    point.pos[1].floor() as i32,
+                    point.pos[2].floor() as i32,
+                    dist
+                ),
+                [sx, sy],
+                point.color,
+            ));
+        }
+    }
+    if cfg.mobs {
+        for marker in &st.markers {
+            let sx = mx + ((marker.x - cx) / scale) as f32;
+            let sy = my + ((marker.z - cz) / scale) as f32;
+            if sx < rx || sy < ry || sx > rx + rw || sy > ry + rh {
+                continue;
+            }
+            draw.fill([sx - 2.0, sy - 2.0, 4.0, 4.0], marker.color);
+        }
+    }
+
+    // 7) 0.11.2：玩家所在位置用小地图同款白色箭头标在图上（朝向按视角方向旋转）。
+    //    拖动地图看别处时也照样标；人在屏幕外时留一行「视角已固定」的提示，按 P 回来。
+    if live {
+        let px = mx + ((camera.position[0] - cx) / scale) as f32;
+        let py = my + ((camera.position[2] - cz) / scale) as f32;
+        let inside = px >= rx + 9.0 && py >= ry + 9.0 && px <= rx + rw - 9.0 && py <= ry + rh - 9.0;
+        if inside {
+            player_marker(draw, px, py, camera.yaw);
+        } else if !following {
+            let hint = "视角已固定 · 按 P 回到你所在的位置";
+            let width = draw.text_width(hint);
+            draw.fill(
+                [mx - width * 0.5 - 6.0, ry + rh - 44.0, width + 12.0, 16.0],
+                0xA0_00_00_00,
+            );
+            draw.text(hint, [mx - width * 0.5, ry + rh - 40.0], GOLD, true);
+        }
+    }
+    for (text, [sx, sy], color) in bubbles {
+        bubble(draw, sx, sy, &text, color);
+    }
+
+    // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
+    if filled == 0 && remaining == 0 {
+        let hint = if st.layer_mode != 0 {
+            format!("Y {} 这一层全是空的（空气）——换一层看看", st.layer_y)
+        } else {
+            format!(
+                "{} 还没有地图记录——先在里面走动一次，再打开这张地图",
+                dimension_name(&view_dim)
+            )
+        };
+        let width = draw.text_width(&hint);
+        draw.text(&hint, [(screen[0] - width) * 0.5, my], TEXT_DIM, true);
+    }
+
+    st.frames = st.frames.wrapping_add(1);
+    let clock = st.frames;
+    drop(st);
+
+    // 9) 顶部四页标签：0.6.2 按要求整排去掉，地图铺到屏幕顶。
+    //    0.6.3 起连“切换/拖动改视野”也没有了：永远只看当前维度、只跟玩家。
+
+    // 10) 底部信息条：两边维度的坐标 + 生物群系。
+    draw_bar(draw, host, screen, camera.position, &view_dim);
+
+    // 11) 右上角一列：关闭、标点列表、回到玩家；右下角：放大、缩小。按钮一律原版 widget_button。
+    let side = side_rects(screen);
+    let _ = draw.widget_button(side[0], &Text::literal("x"), true, false);
+    let _ = draw.widget_button(side[1], &Text::literal("W"), true, false);
+    let _ = draw.widget_button(side[2], &Text::literal("P"), true, false);
+
+    // 11b) 左侧 Y 层按钮列：0.6.2 整列去掉（地表 / ±1 / ±10 都不画、也不响应点击）。
+
+    // 12) 路点列表（默认收起，W 或按钮打开）。
+    let rows = if lock(&STATE).list_open {
+        draw_panel(draw, screen, &points, selected.as_deref(), camera.position)
+    } else {
+        Vec::new()
+    };
+    *lock(&PANEL_ROWS) = rows;
+    *lock(&MARKS) = marks;
+
+    // 13) 右键菜单 / 区块信息 / 提示条 / 命名对话框，一层盖一层。
+    draw_menu(draw, screen);
+    draw_info(draw, screen);
+    draw_notice(draw, screen, clock);
+    draw_dialog(draw, host, screen, mouse);
+
+    // 14) 自检行（0.6.4）。闪退时没有任何日志，只能靠这一行看"死之前"的规模：
+    //     格 = 三个维度所有缓存层加起来多少格，面 = 这一帧交给 gui_paint 多少个方块，
+    //     ms = 这一帧一共花了多少毫秒（引擎给的上限是 100）。
+    let (cells, quads) = {
+        let st = lock(&STATE);
+        let cells: usize = st
+            .caches
+            .values()
+            .flat_map(|cache| cache.levels.values())
+            .map(|level| level.cells.len())
+            .sum();
+        (cells, st.terrain.batch.len())
+    };
+    let ms = host.millis().saturating_sub(t0);
+    let line = format!("格 {} · 面 {} · {} ms", cells, quads, ms);
+    let [_, _, _, mh] = area;
+    draw.fill([rx + 4.0, ry + mh - 18.0, draw.text_width(&line) + 10.0, 14.0], 0x90_00_00_00);
+    draw.text(&line, [rx + 8.0, ry + mh - 16.0], 0xFF9A_A4_AE, false);
+}
+
+/// 采队首那一批网格点。返回（队里还剩多少，队列总长），给右上角的进度用。
+///
+/// 队列只在视野挪了 1/4 屏、尺寸变了、或者队空了而视野又动过的时候才重排
+/// （`rebuild_pending`，按圈往外生成、不排序）。站着不动打开地图时排一次就够，
+/// 拖动时一屏也只重排四次——0.4.0 每帧都重排 + 排序，是超 100ms 被杀的主因。
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    cache: &mut DimCache,
+    host: &dyn ClientHost,
+    world: &LevelRef,
+    key: LevelKey,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    cave: bool,
+    cx: f64,
+    cz: f64,
+    step: f64,
+    cols: i32,
+    rows: i32,
+    frame: u64,
+    dragging: bool,
+) -> (usize, usize) {
+    let q = key.0;
+    cache.q = q;
+    // 0.8.4：手指正在拖地图时，不重排队列、也不采样。
+    // 拖动中视野中心每帧都在动，重排一次就是按圈生成十几万格、再查一遍哈希表，
+    // 和地形重建叠在同一帧就是 0.8.3 那次崩溃（日志 14:25:10）。松手后第一帧再补。
+    if dragging {
+        let level = cache.level_mut(key, frame);
+        return (level.remaining(), level.pending.len());
+    }
+    // 下界：洞穴带取玩家脚上皮那一层；其它维度照旧按地表。
+    let band = if cave {
+        Some(cam_y.floor() as i32)
+    } else {
+        None
+    };
+    // 1) 必要时重排队列。
+    // 洞穴带挪了高度：旧的"探空"结论作废（`shift_band` 顺手把探空的格子删掉）。
+    let reband = match band {
+        Some(b) => cache.level_mut(key, frame).shift_band(b),
+        None => false,
+    };
+    let rebuilt = {
+        let level = cache.level_mut(key, frame);
+        let need_w = cols as f64 * step;
+        let need_h = rows as f64 * step;
+        let built_w = level.built_cols.max(0) as f64 * level.built_step;
+        let built_h = level.built_rows.max(0) as f64 * level.built_step;
+        let far = (cx - level.built_cx).abs() > need_w * 0.25
+            || (cz - level.built_cz).abs() > need_h * 0.25;
+        // 尺寸变了、采样间距变了、或者视野面积明显变大/变小（缩放）才重排。
+        let resized = level.built_cols != cols
+            || level.built_rows != rows
+            || level.built_q != q
+            || need_w > built_w * 1.25
+            || need_h > built_h * 1.25
+            || built_w > need_w * 1.6
+            || built_h > need_h * 1.6;
+        let touched = far
+            || resized
+            || (cx - level.built_cx).abs() > 1.0
+            || (cz - level.built_cz).abs() > 1.0;
+        // 0.8.2：手指拖地图时 `far` 几乎每帧都成立，而重排一次要按圈生成十几万个格子。
+        // 拖动中只允许每 4 帧重排一次（缩放、换层这类 resized/reband 不受限），
+        // 否则一秒钟会重排六十次，直接把 100 ms 的钩子预算撞穿（0.8.1 就是这样崩的）。
+        let forced = resized || reband;
+        let relaxed = far || (touched && level.remaining() == 0);
+        let too_soon = dragging && frame.wrapping_sub(level.repack) < 4;
+        if forced || (relaxed && !too_soon) {
+            rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame);
+            true
+        } else {
+            false
+        }
+    };
+    // 2) 区块没加载的网格点：每 RETRY_EVERY 帧再试一小批（玩家走近了区块才会来）。
+    if frame % RETRY_EVERY == 0 {
+        let retry: Vec<(i32, i32)> = match cache.levels.get(&key) {
+            Some(level) => level.missing.iter().take(RETRY_PER_ROUND).copied().collect(),
+            None => Vec::new(),
+        };
+        if !retry.is_empty() {
+            if let Some(level) = cache.levels.get_mut(&key) {
+                for grid_key in &retry {
+                    level.missing.remove(grid_key);
+                }
+                probe_host(level, host, world, key, &retry, band);
+            }
+        }
+    }
+    // 3) 队首一批：先看别的层有没有现成的（缩放来回切时一个宿主调用都不用发）。
+    let budget = if rebuilt {
+        SCAN_ON_REBUILD
+    } else {
+        SCAN_PER_FRAME
+    };
+    // 同一层高下别的采样间距，由细到粗排好：细的那层最准，优先用它推。
+    let mut others: Vec<LevelKey> = cache
+        .levels
+        .keys()
+        .copied()
+        .filter(|other| other.1 == key.1 && other.2 == key.2 && other.0 != q)
+        .collect();
+    others.sort_unstable();
+    let keys: Vec<(i32, i32)> = match cache.levels.get(&key) {
+        Some(level) => {
+            let end = (level.cursor + LOCAL_PER_FRAME).min(level.pending.len());
+            level.pending[level.cursor..end].to_vec()
+        }
+        None => Vec::new(),
+    };
+    let mut local: Vec<((i32, i32), Cell)> = Vec::new();
+    let mut ask: Vec<(i32, i32)> = Vec::new();
+    let mut processed = 0usize;
+    for grid_key in &keys {
+        if let Some(cell) = resolve_local(&cache.levels, &others, q, *grid_key) {
+            local.push((*grid_key, cell));
+            processed += 1;
+        } else if ask.len() < budget {
+            ask.push(*grid_key);
+            processed += 1;
+        } else {
+            break;
+        }
+    }
+    // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
+    //     0.6.0 是一次性把 448 列全交给 `client_surface_heights`，再逐列探三格，
+    //     大范围加载时一帧就过 100ms（日志第 227 行）。现在每批 16 列、累计 8ms 就停手，
+    //     没轮到的列不消耗游标，下一帧从原处接着来。
+    let mut asked = 0usize;
+    if !ask.is_empty() {
+        let start = host.millis();
+        if let Some(level) = cache.levels.get_mut(&key) {
+            while asked < ask.len() {
+                if asked > 0 && host.millis().saturating_sub(start) >= SCAN_MS {
+                    break;
+                }
+                let end = (asked + SCAN_CHUNK).min(ask.len());
+                probe_host(level, host, world, key, &ask[asked..end], band);
+                asked = end;
+            }
+        }
+    }
+    // 这一帧没问到的列，游标不能往前走，否则它们会被跳过（看上去永远是空洞）。
+    processed = processed.saturating_sub(ask.len() - asked);
+    let Some(level) = cache.levels.get_mut(&key) else {
+        return (0, 0);
+    };
+    for (grid_key, cell) in local {
+        insert_cell(level, key, grid_key, cell);
+    }
+    level.cursor += processed;
+    if level.cells.len() > MAX_CELLS_PER_LEVEL {
+        // 走得太远：这一层整层作废，下次按当前视野重排（内存不能越用越大）。
+        level.clear();
+    }
+    (level.remaining(), level.pending.len())
+}
+
+/// 按当前视野重排队列：从玩家脚下那一格开始，一圈一圈往外生成，缺的才入队。
+///
+/// 不排序、不算距离，生成量就是视野面积，所以拖动时重排四次也花不了多少时间。
+#[allow(clippy::too_many_arguments)]
+fn rebuild_pending(
+    level: &mut Level,
+    q: i32,
+    cam_x: f64,
+    cam_z: f64,
+    cx: f64,
+    cz: f64,
+    step: f64,
+    cols: i32,
+    rows: i32,
+    frame: u64,
+) {
+    // 玩家走远了：原先"没加载"的那些列可能已经加载了，全部重新排队。
+    if (cam_x - level.missing_at[0]).abs() + (cam_z - level.missing_at[1]).abs() > 24.0 {
+        level.missing.clear();
+        level.missing_at = [cam_x, cam_z];
+    }
+    let half_w = cols as f64 * step * 0.5;
+    let half_h = rows as f64 * step * 0.5;
+    let gx_min = grid(cx - half_w, q);
+    let gx_max = grid(cx + half_w, q);
+    let gz_min = grid(cz - half_h, q);
+    let gz_max = grid(cz + half_h, q);
+    // 玩家那一格夹回视野里：不然去很远的地图上会生成上百万个圈。
+    let pgx = grid(cam_x, q).clamp(gx_min, gx_max);
+    let pgz = grid(cam_z, q).clamp(gz_min, gz_max);
+    let max_r = (gx_max - pgx)
+        .max(pgx - gx_min)
+        .max((gz_max - pgz).max(pgz - gz_min));
+    let mut need: Vec<(i32, i32)> = std::mem::take(&mut level.pending);
+    need.clear();
+    let capacity = ((gx_max - gx_min + 1) * (gz_max - gz_min + 1)).max(1) as usize;
+    if need.capacity() < capacity {
+        need.reserve(capacity - need.capacity());
+    }
+    queue_push(level, gx_min, gx_max, gz_min, gz_max, pgx, pgz, &mut need);
+    for r in 1..=max_r {
+        for gx in (pgx - r)..=(pgx + r) {
+            queue_push(level, gx_min, gx_max, gz_min, gz_max, gx, pgz - r, &mut need);
+            queue_push(level, gx_min, gx_max, gz_min, gz_max, gx, pgz + r, &mut need);
+        }
+        for gz in (pgz - r + 1)..=(pgz + r - 1) {
+            queue_push(level, gx_min, gx_max, gz_min, gz_max, pgx - r, gz, &mut need);
+            queue_push(level, gx_min, gx_max, gz_min, gz_max, pgx + r, gz, &mut need);
+        }
+    }
+    level.pending = need;
+    level.cursor = 0;
+    level.built_cx = cx;
+    level.built_cz = cz;
+    level.built_cols = cols;
+    level.built_rows = rows;
+    level.built_step = step;
+    level.built_q = q;
+    level.repack = frame;
+}
+
+/// 视野内、还没采、也没问过"没加载"的网格点才入队。
+#[allow(clippy::too_many_arguments)]
+fn queue_push(
+    level: &Level,
+    gx_min: i32,
+    gx_max: i32,
+    gz_min: i32,
+    gz_max: i32,
+    gx: i32,
+    gz: i32,
+    need: &mut Vec<(i32, i32)>,
+) {
+    if gx < gx_min || gx > gx_max || gz < gz_min || gz > gz_max {
+        return;
+    }
+    let key = (gx, gz);
+    if !level.cells.contains_key(&key) && !level.missing.contains(&key) {
+        need.push(key);
+    }
+}
+
+/// 别的采样间距里有没有现成的这一格（缩小时从细的那层推，放大时从粗的那层凑）。
+///
+/// `others` 是同一层高下别的采样间距，由细到粗排好；细层最准，所以取第一个有色的。
+fn resolve_local(
+    levels: &HashMap<LevelKey, Level>,
+    others: &[LevelKey],
+    q: i32,
+    key: (i32, i32),
+) -> Option<Cell> {
+    let wx = key.0 as f64 * q as f64;
+    let wz = key.1 as f64 * q as f64;
+    for other in others {
+        let Some(level) = levels.get(other) else {
+            continue;
+        };
+        let other_key = (grid(wx, other.0), grid(wz, other.0));
+        if let Some(cell) = level.cells.get(&other_key) {
+            if cell.color != 0 {
+                return Some(*cell);
+            }
+        }
+    }
+    None
+}
+
+/// 真正去问宿主：一次拿一批顶面高度，再逐列找地图色。
+///
+/// 探过但没东西的列也写进缓存（`color = 0`），下次不再问——0.3.x 里这些列永远"缺"，
+/// 每帧都把名额占掉，地图看上去一直加载不完。
+fn probe_host(
+    level: &mut Level,
+    host: &dyn ClientHost,
+    world: &LevelRef,
+    key: LevelKey,
+    need: &[(i32, i32)],
+    band: Option<i32>,
+) {
+    if need.is_empty() {
+        return;
+    }
+    let (q, mode, layer_y) = key;
+    let columns: Vec<(i32, i32)> = need.iter().map(|(gx, gz)| (*gx * q, *gz * q)).collect();
+    let Ok(heights) = host.client_surface_heights(&columns, Heightmap::WorldSurface) else {
+        // 拿不到高度（没有世界）：当"没加载"处理，保证队列能往前走。
+        for grid_key in need {
+            if level.missing.len() < MISSING_CAP {
+                level.missing.insert(*grid_key);
+            }
+        }
+        return;
+    };
+    // 0.3.x 每探一格都要 host.block_states() 一次；这里整个批次只开一次。
+    let states = host.block_states();
+    for ((gx, gz), height) in need.iter().zip(heights) {
+        let (wx, wz) = (*gx * q, *gz * q);
+        let Some(top) = height else {
+            // 区块还没加载：记下来，隔一阵再试。
+            if level.missing.len() < MISSING_CAP {
+                level.missing.insert((*gx, *gz));
+            }
+            continue;
+        };
+        let (color, found) = if mode == 0 {
+            // 地表：普通维度从顶面往下探；下界走"玩家脚上皮往下"的洞穴带。
+            column_color(host, world, &states, wx, wz, top, band)
+        } else {
+            // Y 层切片：只看这一层这一个方块。空气没地图色 → 这一格是空的（矿洞）。
+            let color = world
+                .block_state(host, [wx, layer_y, wz])
+                .map(|state| map_rgb(&states, state))
+                .unwrap_or(0);
+            (color, layer_y)
+        };
+        // 洞穴带里 `top` 存"取到色的那一格"而不是屋顶：明暗靠邻格高差算，
+        // 拿屋顶当高度的话整片一样平，拿地面高度才有起伏。
+        let surface = if band.is_some() && color != 0 {
+            found
+        } else {
+            top
+        };
+        insert_cell(
+            level,
+            key,
+            (*gx, *gz),
+            Cell {
+                y: found,
+                top: surface,
+                color,
+                shaded: 0,
+            },
+        );
+    }
+}
+
+/// 写一格，顺手把明暗算好，并重算靠它吃饭的南、东两格。
+///
+/// 明暗在写入时算一次就存进 `shaded`：画地形时每个格子只查一次表，
+/// 不用每帧再查两次邻格（0.4.0 每帧几万格 × 三次查表，是超时的另一个原因）。
+fn insert_cell(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Cell) {
+    let shade = shade_of(level, layer, key, cell.y, cell.top);
+    cell.shaded = if cell.color != 0 {
+        shade_color(cell.color, shade)
+    } else {
+        0
+    };
+    level.cells.insert(key, cell);
+    for neighbour in [(key.0, key.1 + 1), (key.0 + 1, key.1)] {
+        let Some(other) = level.cells.get(&neighbour) else {
+            continue;
+        };
+        let (y, top, color) = (other.y, other.top, other.color);
+        if color == 0 {
+            continue;
+        }
+        let shade = shade_of(level, layer, neighbour, y, top);
+        if let Some(other) = level.cells.get_mut(&neighbour) {
+            other.shaded = shade_color(color, shade);
+        }
+    }
+}
+
+/// 明暗：北、西两个邻格的高差 + 高度哈希的伪随机微扰（网格下标作键，邻格就是 ±1）。
+///
+/// Y 层切片是"这一层有什么"而不是地形，高差没有意义，所以整层用一个固定亮度。
+fn shade_of(level: &Level, layer: LevelKey, key: (i32, i32), y: i32, top: i32) -> f32 {
+    if layer.1 != 0 {
+        return 0.9;
+    }
+    let north = level.cells.get(&(key.0, key.1 - 1)).map_or(top, |cell| cell.top);
+    let west = level.cells.get(&(key.0 - 1, key.1)).map_or(top, |cell| cell.top);
+    let slope = (top - north) as f32 * 0.10 + (top - west) as f32 * 0.06;
+    let base = 0.78 + ((y as u32).wrapping_mul(2_654_435_761) & 0xFF) as f32 / 255.0 * 0.12;
+    (base + slope).clamp(0.45, 1.0)
+}
+
+/// 一格盖几个方块（采样间距），至少 1。
+fn quantum(step: f64) -> i32 {
+    (step.round() as i32).max(1)
+}
+
+/// 这个维度是不是"头顶上有天花板"（下界）。
+///
+/// 下界的 WORLD_SURFACE 高度永远指向屋顶那几层基岩，从顶面往下探三格只会拿到基岩灰，
+/// 整张图就是一片死灰——这就是"下界小地图只看得见最上面基岩层"的原因。
+pub(crate) fn roofed(dim: &str) -> bool {
+    dim == "minecraft:the_nether"
+}
+
+/// 一列怎么取色，返回（地图色，取到的那格的 y）。
+///
+/// `band = None`：普通地表。从顶面往下最多 `PROBE` 格，找第一块有地图色的方块。
+/// `band = Some(feet)`：有天花板的维度。从 `feet + CAVE_ABOVE` 往下最多 `CAVE_DEPTH` 格，
+/// 所以看到的是"你脚下这一层的洞穴地面"，而不是屋顶。
+pub(crate) fn column_color(
+    host: &dyn ClientHost,
+    world: &LevelRef,
+    states: &BlockStates<'_>,
+    x: i32,
+    z: i32,
+    top: i32,
+    band: Option<i32>,
+) -> (u32, i32) {
+    match band {
+        None => {
+            for dy in 0..PROBE {
+                let y = top - 1 - dy;
+                if let Some(state) = world.block_state(host, [x, y, z]) {
+                    let rgb = map_rgb(states, state);
+                    if rgb != 0 {
+                        return (rgb, y);
+                    }
+                }
+            }
+            (0, top - 1)
+        }
+        Some(feet) => {
+            let start = (feet + CAVE_ABOVE).min(top - 1);
+            let stop = start - CAVE_DEPTH;
+            let mut y = start;
+            while y > stop {
+                if let Some(state) = world.block_state(host, [x, y, z]) {
+                    let rgb = map_rgb(states, state);
+                    if rgb != 0 {
+                        return (rgb, y);
+                    }
+                } else {
+                    break;
+                }
+                y -= 1;
+            }
+            (0, start)
+        }
+    }
+}
+
+/// 方块状态 → 地图色（0 = 没有）。同一种方块只问宿主一次。
+pub(crate) fn map_rgb(states: &BlockStates<'_>, state: BlockState) -> u32 {
+    let mut memo = lock(&MAP_RGB);
+    if let Some(rgb) = memo.get(&state) {
+        return *rgb;
+    }
+    let rgb = states.map_color(state).map(palette).unwrap_or(0);
+    memo.insert(state, rgb);
+    rgb
+}
+
+/// 从已采的格子算 LOD 边界：把格子按到玩家的距离分箱，最外面还有一片格子的那一箱就是边界。
+/// （原 mod 的圈是服务端渲染距离；客户端版只能按自己手上这块图的边界估。）
+///
+/// 格子是网格下标（× 间距才是世界坐标），一层最多十几万个，所以隔一个采一个。
+fn lod(cells: &HashMap<(i32, i32), Cell>, q: i32, px: f64, pz: f64) -> (f64, u64) {
+    const BIN: f64 = 128.0;
+    const BINS: usize = 96;
+    const BIN2: f64 = BIN * BIN;
+    let q = q as f64;
+    let mut bins = [0u32; BINS];
+    for (index, (gx, gz)) in cells.keys().enumerate() {
+        if index % 2 == 1 {
+            continue;
+        }
+        let dx = *gx as f64 * q - px;
+        let dz = *gz as f64 * q - pz;
+        // 用距离平方分箱，省掉每个格子一次开方。
+        let bin = ((dx * dx + dz * dz) / BIN2).sqrt() as usize;
+        if bin < BINS {
+            bins[bin] += 1;
+        }
+    }
+    let mut edge = 0;
+    for (bin, count) in bins.iter().enumerate() {
+        if *count >= 8 {
+            edge = bin;
+        }
+    }
+    let blocks = ((edge as f64 + 1.0) * BIN).max(64.0);
+    let chunks = (((blocks * 2.0) / 16.0).round() as u64).pow(2);
+    (blocks, chunks.max(1))
+}
+
+fn draw_circle(draw: &mut dyn DrawContext, x: f32, y: f32, radius: f32, color: u32) {
+    let steps = 96;
+    for i in 0..steps {
+        let angle = i as f32 * std::f32::consts::TAU / steps as f32;
+        let (sin, cos) = angle.sin_cos();
+        draw.fill(
+            [x + cos * radius - 1.0, y + sin * radius - 1.0, 2.5, 2.5],
+            color,
+        );
+    }
+}
+
+fn draw_compass(draw: &mut dyn DrawContext, area: [f32; 4]) {
+    let [rx, ry, rw, rh] = area;
+    let labels: [(&str, f32, f32); 8] = [
+        ("X-Z-", 0.02, 0.02),
+        ("Z-", 0.48, 0.005),
+        ("X+Z-", 0.90, 0.02),
+        ("X-", 0.005, 0.47),
+        ("X+", 0.94, 0.47),
+        ("X-Z+", 0.02, 0.94),
+        ("Z+", 0.48, 0.965),
+        ("X+Z+", 0.90, 0.94),
+    ];
+    for (label, fx, fy) in labels {
+        let width = draw.text_width(label);
+        let x = rx + rw * fx;
+        let y = ry + rh * fy;
+        draw.fill([x - 3.0, y - 1.0, width + 6.0, 12.0], 0x80_00_00_00);
+        draw.text(label, [x, y + 1.0], 0xFFE8_E8_E8, false);
+    }
+}
+
+fn draw_bar(
+    draw: &mut dyn DrawContext,
+    host: &dyn ClientHost,
+    screen: [f32; 2],
+    pos: [f64; 3],
+    view_dim: &str,
+) {
+    let [bx, by, bw, bh] = bar_rect(screen);
+    draw.fill([bx, by, bw, bh], BAR_BG);
+    draw.fill([bx, by, bw, 1.0], PANEL_LINE);
+    let x = pos[0].floor() as i32;
+    let y = pos[1].floor() as i32;
+    let z = pos[2].floor() as i32;
+    let dim = lock(&STATE).current.clone();
+    let line1 = match dim.as_str() {
+        "minecraft:the_nether" => format!(
+            "下界：X {} Y {} Z {}    主世界：X {} Z {}",
+            x,
+            y,
+            z,
+            x * 8,
+            z * 8
+        ),
+        "minecraft:the_end" => format!("末地：X {} Y {} Z {}    下界：—", x, y, z),
+        _ => format!(
+            "主世界：X {} Y {} Z {}    下界：X {} Z {}",
+            x,
+            y,
+            z,
+            x / 8,
+            z / 8
+        ),
+    };
+    draw.text(&line1, [bx + 14.0, by + bh * 0.16], TEXT, true);
+    // 第二行：生物群系（短剑图标 + 金色名字），末地/下界也一样。
+    let biome = if view_dim == dim {
+        biome_at(host, [x, y.max(-64) , z])
+    } else {
+        "—".to_string()
+    };
+    let icon_y = by + bh * 0.62;
+    draw.fill([bx + 14.0, icon_y + 2.0, 5.0, 8.0], GOLD);
+    draw.fill([bx + 12.5, icon_y, 8.0, 2.0], GOLD);
+    draw.text(&biome, [bx + 28.0, icon_y], GOLD, true);
+}
+
+fn draw_panel(
+    draw: &mut dyn DrawContext,
+    screen: [f32; 2],
+    points: &[waypoints::Waypoint],
+    selected: Option<&str>,
+    eye: [f64; 3],
+) -> Vec<(String, [f32; 4])> {
+    let width = 208.0_f32.min(screen[0] * 0.42);
+    let [_, my, _, mh] = map_rect(screen);
+    // 0.8.1：右侧留出 60 像素给右下角的放大 / 缩小按钮，面板整体左移，别压住它们。
+    let px = (screen[0] - width - 60.0).max(6.0);
+    let py = my + 8.0;
+    let ph = (mh - 16.0).max(80.0);
+    draw.fill([px, py, width, ph], PANEL_BG);
+    draw.fill([px, py, width, 1.0], PANEL_LINE);
+    draw.text("标点", [px + 10.0, py + 6.0], TEXT, true);
+    draw.text("点标点可传送", [px + width - 82.0, py + 6.0], TEXT_DIM, false);
+    let mut rows = Vec::new();
+    let mut dels = Vec::new();
+    let mut y = py + 26.0;
+    for point in points {
+        if y + ROW_H > py + ph - 8.0 {
+            break;
+        }
+        if selected == Some(point.name.as_str()) {
+            draw.fill([px + 3.0, y - 2.0, width - 6.0, ROW_H - 2.0], 0x80_2C_5B_39);
+        }
+        draw.fill([px + 8.0, y + 5.0, 8.0, 8.0], point.color);
+        let name: String = point.name.chars().take(14).collect();
+        draw.text(&name, [px + 22.0, y + 1.0], TEXT, true);
+        draw.text(
+            &format!(
+                "{} / Y {} / {}",
+                point.pos[0].floor() as i32,
+                point.pos[1].floor() as i32,
+                point.pos[2].floor() as i32
+            ),
+            [px + 22.0, y + 10.0],
+            TEXT_DIM,
+            false,
+        );
+        // 每行右侧一个删除按钮（原版 widget_button）：触屏点它就能删，不用键盘。
+        let del = [px + width - 28.0, y - 1.0, 22.0, 18.0];
+        // 0.8.5：名字右边补一段到玩家的水平距离（右对齐到删除按钮左侧）。
+        let dx = point.pos[0] - eye[0];
+        let dz = point.pos[2] - eye[2];
+        let dist = (dx * dx + dz * dz).sqrt().round() as i64;
+        let dist_text = format!("{} 格", dist);
+        let dist_w = draw.text_width(&dist_text);
+        let dist_x = (px + width - 34.0 - dist_w).max(px + 22.0 + draw.text_width(&name) + 4.0);
+        draw.text(&dist_text, [dist_x, y + 1.0], GOLD, true);
+        let shown = if selected == Some(point.name.as_str()) { "!" } else { "x" };
+        let _ = draw.widget_button(del, &Text::literal(shown), true, false);
+        dels.push((point.name.clone(), del));
+        rows.push((
+            point.name.clone(),
+            [px + 3.0, y - 2.0, width - 32.0, ROW_H - 2.0],
+        ));
+        y += ROW_H;
+    }
+    if rows.is_empty() {
+        draw.text("轻点地图建标点", [px + 10.0, py + 30.0], TEXT_DIM, false);
+    }
+    *lock(&PANEL_DEL) = dels;
+    rows
+}
+
+fn waypoint_badge(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    color: u32,
+    name: &str,
+    picked: bool,
+) {
+    // 0.11.0：按 Xaero 路点样式——纯色块 + 白色首字母（带阴影），不再套黑框和黑芯。
+    let size = if picked { 18.0 } else { 15.0 };
+    let half = size * 0.5;
+    draw.fill([x - half, y - half, size, size], color);
+    let letter = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default();
+    let tw = draw.text_width(&letter);
+    draw.text(
+        &letter,
+        [(x - tw * 0.5).round(), (y - 4.0).round()],
+        0xFF_FF_FF_FF,
+        true,
+    );
+}
+
+fn bubble(draw: &mut dyn DrawContext, x: f32, y: f32, text: &str, color: u32) {
+    let width = draw.text_width(text) + 14.0;
+    let bx = (x + 12.0).min(draw.size()[0] - width - 6.0);
+    let by = y - 20.0;
+    draw.fill([bx, by, width, 16.0], 0xF5_0A_0A_0A);
+    draw.fill([bx, by, width, 1.0], color);
+    draw.fill([bx, by + 15.0, width, 1.0], color);
+    draw.text(text, [bx + 7.0, by + 4.0], color, false);
+}
+
+/// 0.11.2：全屏地图上的玩家位置标记——和小地图里引擎画的白色箭头同款
+/// （黑描边 + 白填充的尖头带尾凹口），按视角朝向旋转（地图上北下南、左西右东）。
+fn player_marker(draw: &mut dyn DrawContext, x: f32, y: f32, yaw: f32) {
+    let rad = yaw.to_radians();
+    let (fx, fy) = (-rad.sin(), rad.cos());
+    let (rx, ry) = (-fy, fx);
+    let point = |ahead: f32, right: f32| -> [f32; 2] {
+        [x + fx * ahead + rx * right, y + fy * ahead + ry * right]
+    };
+    const OUTLINE: u32 = 0xFF_10_10_10;
+    const FILL: u32 = 0xFF_FF_FF_FF;
+    // 先画放大一圈的黑色描边，再画白色内芯（尖头 → 右翼 → 尾凹口 → 左翼）。
+    draw.quad(
+        [
+            point(10.0, 0.0),
+            point(-7.4, 8.2),
+            point(-2.1, 0.0),
+            point(-7.4, -8.2),
+        ],
+        OUTLINE,
+    );
+    draw.quad(
+        [
+            point(7.6, 0.0),
+            point(-5.6, 6.2),
+            point(-1.6, 0.0),
+            point(-5.6, -6.2),
+        ],
+        FILL,
+    );
+}
+
+fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
+    let st = lock(&STATE);
+    let Some(menu) = st.menu.as_ref() else {
+        *lock(&MENU_HITS) = Vec::new();
+        return;
+    };
+    let width = 330.0_f32.min(screen[0] - 16.0);
+    let waypoint_menu = menu.waypoint.is_some();
+    let (items, actions): (&[&str], &[u8]) = if waypoint_menu {
+        (&MENU_ITEMS_WAYPOINT, &MENU_ACTIONS_WAYPOINT)
+    } else {
+        (&MENU_ITEMS, &MENU_ACTIONS)
+    };
+    let header = if waypoint_menu {
+        60.0
+    } else if menu.dim == "minecraft:the_end" {
+        30.0
+    } else {
+        48.0
+    };
+    let height = header + items.len() as f32 * 22.0 + 8.0;
+    let x = menu.point[0].min(screen[0] - width - 6.0).max(6.0);
+    let y = menu.point[1].min(screen[1] - height - 6.0).max(6.0);
+    draw.fill([x, y, width, height], MENU_BG);
+    draw.fill([x, y, width, 1.0], PANEL_LINE);
+    draw.fill([x, y + height - 1.0, width, 1.0], PANEL_LINE);
+    draw.fill([x, y, 1.0, height], PANEL_LINE);
+    draw.fill([x + width - 1.0, y, 1.0, height], PANEL_LINE);
+    let coords_y = if let Some(name) = &menu.waypoint {
+        let short: String = name.chars().take(16).collect();
+        draw.text(&format!("标点：{}", short), [x + 12.0, y + 8.0], GOLD, true);
+        y + 22.0
+    } else {
+        y + 8.0
+    };
+    draw.text(
+        &format!(
+            "X: {}   Y: {}   Z: {}",
+            menu.world[0], menu.world[1], menu.world[2]
+        ),
+        [x + 12.0, coords_y],
+        TEXT,
+        true,
+    );
+    if header > 30.0 {
+        if let Some((dx, dz)) = destination(menu.world, &menu.dim) {
+            let label = if menu.dim == "minecraft:the_nether" {
+                "下界传送门 → 主世界"
+            } else {
+                "主世界 → 下界"
+            };
+            draw.text(
+                &format!("{}: {} {} {}", label, dx, menu.world[1], dz),
+                [x + 12.0, coords_y + 14.0],
+                LAVENDER,
+                true,
+            );
+        }
+    }
+    let sep = y + header - 8.0;
+    draw.fill([x + 6.0, sep, width - 12.0, 1.0], PANEL_LINE);
+    let mut hits = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let iy = y + header + index as f32 * 22.0;
+        draw.text(item, [x + 14.0, iy + 6.0], 0xFF_E9_ED_F1, true);
+        hits.push((actions[index], [x + 6.0, iy, width - 12.0, 22.0]));
+    }
+    drop(st);
+    *lock(&MENU_HITS) = hits;
+}
+
+fn draw_info(draw: &mut dyn DrawContext, screen: [f32; 2]) {
+    let st = lock(&STATE);
+    let Some(info) = st.info.as_ref() else {
+        return;
+    };
+    let width = 360.0_f32.min(screen[0] - 20.0);
+    let x = (screen[0] - width) * 0.5;
+    let y = map_rect(screen)[1] + 12.0;
+    draw.fill([x, y, width, 58.0], MENU_BG);
+    draw.fill([x, y, width, 1.0], PANEL_LINE);
+    draw.fill([x, y + 57.0, width, 1.0], PANEL_LINE);
+    let cx = info.pos[0] >> 4;
+    let cz = info.pos[2] >> 4;
+    let rx = info.pos[0] >> 9;
+    let rz = info.pos[2] >> 9;
+    draw.text(
+        &format!(
+            "{} · 区块 {} {}   区域 {} {}",
+            dimension_name(&info.dim),
+            cx,
+            cz,
+            rx,
+            rz
+        ),
+        [x + 12.0, y + 8.0],
+        TEXT,
+        true,
+    );
+    draw.text(
+        &format!("群系：{}", info.biome),
+        [x + 12.0, y + 24.0],
+        GOLD,
+        true,
+    );
+    draw.text(
+        &format!("X {} Y {} Z {}  ·  点击关闭", info.pos[0], info.pos[1], info.pos[2]),
+        [x + 12.0, y + 40.0],
+        TEXT_DIM,
+        false,
+    );
+}
+
+fn draw_notice(draw: &mut dyn DrawContext, screen: [f32; 2], clock: u64) {
+    let st = lock(&STATE);
+    let Some((text, at)) = st.notice.as_ref() else {
+        return;
+    };
+    if clock.saturating_sub(*at) > 160 {
+        return;
+    }
+    let width = draw.text_width(text) + 20.0;
+    let x = (screen[0] - width) * 0.5;
+    let y = bar_rect(screen)[1] - 26.0;
+    draw.fill([x, y, width, 18.0], 0xE0_0A_0A_0A);
+    draw.text(text, [x + 10.0, y + 6.0], TEXT, true);
+}
+
+fn draw_dialog(
+    draw: &mut dyn DrawContext,
+    host: &dyn ClientHost,
+    screen: [f32; 2],
+    mouse: [f32; 2],
+) {
+    let mut st = lock(&STATE);
+    let Some(dialog) = st.dialog.as_mut() else {
+        return;
+    };
+    let rect = dialog_rect(screen);
+    let [x, y, w, h] = rect;
+    draw.fill([0.0, 0.0, screen[0], screen[1]], 0xB0_00_00_00);
+    draw.fill([x, y, w, h], 0xF4_1A_20_28);
+    draw.fill([x, y, w, 1.0], PANEL_LINE);
+    draw.fill([x, y + h - 1.0, w, 1.0], PANEL_LINE);
+    draw.fill([x, y, 1.0, h], PANEL_LINE);
+    draw.fill([x + w - 1.0, y, 1.0, h], PANEL_LINE);
+    draw.text("标点名称", [x + 18.0, y + 12.0], TEXT, true);
+    draw.text("Y 层级", [x + 18.0, y + 62.0], 0xFF_C8_CF_D6, false);
+    draw.text(
+        "地表直接填；想标矿洞就填那一层的高度（-64 到 320）",
+        [x + 130.0, y + 62.0],
+        0xFF_9A_A4_AE,
+        false,
+    );
+    draw.text("颜色", [x + 18.0, y + 112.0], 0xFF_C8_CF_D6, false);
+    // 八个色块：选中的加一圈白边（和原 mod 一样）。
+    let swatches = swatch_rects(rect);
+    for (index, swatch) in swatches.iter().enumerate() {
+        let color = waypoints::COLORS[index % waypoints::COLORS.len()];
+        if index == dialog.color {
+            draw.fill(
+                [swatch[0] - 2.0, swatch[1] - 2.0, swatch[2] + 4.0, swatch[3] + 4.0],
+                0xFF_F2_F2_F2,
+            );
+        }
+        draw.fill(*swatch, color);
+    }
+    draw.text(
+        "回车保存，Esc 取消",
+        [x + 18.0, y + 172.0],
+        0xFF_9A_A4_AE,
+        false,
+    );
+    let _ = dialog.widgets.draw(draw, host, mouse);
+}
+
+/// 对话框里那些控件的矩形：建的时候和画的时候都走这一份。
+fn dialog_widget_rects(screen: [f32; 2]) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let rect = dialog_rect(screen);
+    let [x, y, w, _] = rect;
+    let field = [x + 18.0, y + 30.0, w - 36.0, 20.0];
+    let y_field = [x + 18.0, y + 80.0, 100.0, 20.0];
+    let cancel = [x + w - 18.0 - 96.0, y + 196.0, 96.0, 20.0];
+    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 196.0, 96.0, 20.0];
+    (field, y_field, save, cancel)
+}
+
+fn open_dialog(host: &dyn ClientHost, pos: [f64; 3], dim: String) {
+    let screen = *lock(&LAST_SCREEN);
+    if screen[0] <= 0.0 {
+        return;
+    }
+    let (field_rect, y_rect, save_rect, cancel_rect) = dialog_widget_rects(screen);
+    let mut widgets = Widgets::new();
+    let field = widgets.add_text_field(TextField::new(field_rect, 28));
+    let y_field = widgets.add_text_field(TextField::new(y_rect, 6));
+    let save = widgets.add_button(Button::new(save_rect, Text::literal("保存")));
+    let cancel = widgets.add_button(Button::new(cancel_rect, Text::literal("取消")));
+    if let Some(field_ref) = widgets.text_field_mut(field) {
+        field_ref.set_value(&format!("标点 {}", waypoints::count() + 1));
+    }
+    if let Some(field_ref) = widgets.text_field_mut(y_field) {
+        field_ref.set_value(&format!("{}", pos[1].floor() as i32));
+    }
+    widgets.set_focus(host, Some(field));
+    lock(&STATE).dialog = Some(Dialog {
+        widgets,
+        field,
+        y_field,
+        save,
+        cancel,
+        color: waypoints::next_color(),
+        pos,
+        dim,
+    });
+}
+
+fn commit_dialog(host: &dyn ClientHost) {
+    let Some(dialog) = lock(&STATE).dialog.take() else {
+        return;
+    };
+    let typed = dialog
+        .widgets
+        .text_field(dialog.field)
+        .map(|field| field.value().trim().to_string())
+        .unwrap_or_default();
+    let name = if typed.is_empty() {
+        format!("标点 {}", waypoints::count() + 1)
+    } else {
+        typed
+    };
+    // Y 层级：填了数字就用它，填的不是数字就退回点的那一格的高度。
+    let typed_y = dialog
+        .widgets
+        .text_field(dialog.y_field)
+        .map(|field| field.value().trim().to_string())
+        .unwrap_or_default();
+    let y = typed_y
+        .parse::<i32>()
+        .map(|value| value.clamp(MIN_LAYER_Y, MAX_LAYER_Y))
+        .unwrap_or(dialog.pos[1].floor() as i32);
+    let color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
+    let pos = [dialog.pos[0], y as f64, dialog.pos[2]];
+    if let Some(saved) = waypoints::add_named(host, &name, pos, color, &dialog.dim) {
+        let mut st = lock(&STATE);
+        let clock = st.frames;
+        st.selected = Some(saved);
+        st.notice = Some(("标点已保存".to_string(), clock));
+    }
+}
+
+// ── 输入 ─────────────────────────────────────────────────────────
+
+// 0.6.2：缩放（+/- 按钮、滚轮、键盘 -/=）整块去掉了，比例固定为 DEFAULT_SCALE。
+// Y 层切片（地表 / ±1 / ±10、键盘 Y / PageUp / PageDown / ↑ / ↓）也一起去掉，
+// 永远看地表层，`st.layer_mode` 恒为 0。
+
+fn world_at(point: [f32; 2], dim: &str) -> [i32; 3] {
+    let st = lock(&STATE);
+    let screen = *lock(&LAST_SCREEN);
+    let area = map_rect(screen);
+    let cache = st.caches.get(dim);
+    let (cx, cz, scale) = cache
+        .map(|cache| (cache.center_x, cache.center_z, cache.scale))
+        .unwrap_or((0.0, 0.0, DEFAULT_SCALE));
+    let wx = cx + (point[0] - (area[0] + area[2] * 0.5)) as f64 * scale;
+    let wz = cz + (point[1] - (area[1] + area[3] * 0.5)) as f64 * scale;
+    [wx.floor() as i32, 0, wz.floor() as i32]
+}
+
+/// 菜单里的坐标要给个头上有面的 Y：先取缓存里的顶面高度，没有就用 0（外面再兜底）。
+fn surface_y(dim: &str, x: i32, z: i32) -> i32 {
+    let st = lock(&STATE);
+    if let Some(cache) = st.caches.get(dim) {
+        let q = cache.q.max(1);
+        let key = (q, st.layer_mode, st.layer_y);
+        let grid_key = (grid(x as f64, q), grid(z as f64, q));
+        if let Some(cell) = cache.levels.get(&key).and_then(|level| level.cells.get(&grid_key)) {
+            return cell.top;
+        }
+    }
+    drop(st);
+    0
+}
+
+/// 目标这一列现在能不能算出安全的落脚 Y。
+///
+/// 主世界/末地问客户端区块的高度图（MotionBlockingNoLeaves：不落到树冠上）；
+/// 下界 WorldSurface 永远指向基岩屋顶，改成在已加载的区块里找最近的
+/// 「脚和头是空气、脚下有实心方块（避开岩浆/火）」的一格。
+/// 区块还没加载就返回 None——调用方会等传送过去、区块到了之后再修正落脚点。
+fn standing_y(host: &dyn ClientHost, dim: &str, x: i32, z: i32, near: i32) -> Option<i32> {
+    if roofed(dim) {
+        let player = host.local_player()?;
+        let world = player.level(host)?;
+        if !world.is_loaded(host, [x, 64, z]) {
+            return None;
+        }
+        let states = host.block_states();
+        let air = |y: i32| -> bool {
+            world
+                .block_state(host, [x, y, z])
+                .is_some_and(|state| map_rgb(&states, state) == 0)
+        };
+        let standable = |y: i32| -> bool {
+            if !air(y) || !air(y + 1) {
+                return false;
+            }
+            let Some(below) = world.block_state(host, [x, y - 1, z]) else {
+                return false;
+            };
+            if map_rgb(&states, below) == 0 {
+                return false;
+            }
+            // 别落在岩浆或火上面（下界常见）。
+            if let Some(name) = host.block_state_string(below) {
+                if name.contains("lava") || name.contains("fire") || name.contains("magma") {
+                    return false;
+                }
+            }
+            true
+        };
+        let start = near.clamp(4, 124);
+        for y in (5..=start).rev() {
+            if standable(y) {
+                return Some(y);
+            }
+        }
+        for y in (start + 1)..=125 {
+            if standable(y) {
+                return Some(y);
+            }
+        }
+        return None;
+    }
+    host.client_surface_heights(&[(x, z)], Heightmap::MotionBlockingNoLeaves)
+        .ok()?
+        .into_iter()
+        .next()
+        .flatten()
+}
+
+fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
+    // 菜单挂在"正在看的那一维"上：在 Nether 页右键，建的就是下界路点。
+    let (dim, mode, layer_y) = {
+        let st = lock(&STATE);
+        (st.current.clone(), st.layer_mode, st.layer_y)
+    };
+    let mut world = world_at(point, &dim);
+    // 这一格的顶面高度（地表层和切片层都记着），传送和建标点都拿它当默认 Y。
+    let top = surface_y(&dim, world[0], world[2]);
+    let fallback = if top != 0 {
+        top
+    } else if let Some(camera) = host.camera() {
+        camera.position[1].floor() as i32
+    } else {
+        64
+    };
+    let (mut tp_y, y_known);
+    if mode != 0 {
+        // Y 层切片：菜单上显示的就是你在看的那一层。
+        world[1] = layer_y;
+        // 传送时：点到空洞（矿洞）就落在这一层，点到实心就落到地表，别把人塞进石头里。
+        if layer_is_solid(&dim, world[0], world[2]) {
+            tp_y = top.max(fallback);
+        } else {
+            tp_y = layer_y;
+        }
+        y_known = true;
+    } else {
+        // 0.11.3：先用客户端当前区块算精确落脚点（不再用缓存网格那一列的高度顶着，
+        // 差一两格落在悬崖/树顶外就会在空中摔死）；区块没加载就先不认这个 Y。
+        let exact = standing_y(host, &dim, world[0], world[2], fallback);
+        tp_y = exact.unwrap_or(fallback);
+        y_known = exact.is_some();
+        world[1] = tp_y;
+    }
+    let biome = biome_at(host, world);
+    *lock(&MENU_HITS) = Vec::new();
+    lock(&STATE).menu = Some(Menu {
+        world,
+        tp_y,
+        point,
+        dim,
+        biome,
+        waypoint: None,
+        y_known,
+    });
+}
+
+/// 0.11.3：点已有标点弹的菜单（直接传送 / 跨维度 / 删除）。
+fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
+    let Some(point) = waypoints::find(name) else {
+        return;
+    };
+    let current = lock(&STATE).current.clone();
+    let dim = if point.dim.is_empty() {
+        current
+    } else {
+        point.dim.clone()
+    };
+    let world = [
+        point.pos[0].floor() as i32,
+        point.pos[1].floor() as i32,
+        point.pos[2].floor() as i32,
+    ];
+    let biome = biome_at(host, world);
+    *lock(&MENU_HITS) = Vec::new();
+    lock(&STATE).menu = Some(Menu {
+        world,
+        tp_y: world[1],
+        point: anchor,
+        dim,
+        biome,
+        waypoint: Some(point.name.clone()),
+        y_known: true,
+    });
+}
+
+/// 当前层里这一格是不是实心（有地图色 = 有方块）。
+fn layer_is_solid(dim: &str, x: i32, z: i32) -> bool {
+    let st = lock(&STATE);
+    let Some(cache) = st.caches.get(dim) else {
+        return true;
+    };
+    let key = (cache.q.max(1), st.layer_mode, st.layer_y);
+    let grid_key = (grid(x as f64, key.0), grid(z as f64, key.0));
+    cache
+        .levels
+        .get(&key)
+        .and_then(|level| level.cells.get(&grid_key))
+        .map_or(true, |cell| cell.color != 0)
+}
+
+fn run_menu(host: &dyn ClientHost, action: u8) {
+    let (menu, current) = {
+        let mut st = lock(&STATE);
+        (st.menu.take(), st.current.clone())
+    };
+    let Some(menu) = menu else {
+        return;
+    };
+    match action {
+        0 => {
+            lock(&STATE).info = Some(Info {
+                pos: menu.world,
+                dim: menu.dim,
+                biome: menu.biome,
+            });
+        }
+        1 => {
+            // 创建标点：名字 + 颜色 + Y 层级都在对话框里选。
+            let pos = [
+                menu.world[0] as f64 + 0.5,
+                menu.world[1] as f64,
+                menu.world[2] as f64 + 0.5,
+            ];
+            open_dialog(host, pos, menu.dim.clone());
+        }
+        2 => {
+            // 传送到对应维度（主世界 ↔ 下界 1:8 换算后的位置）。
+            if let Some((dx, dz)) = destination(menu.world, &menu.dim) {
+                let target = other_dimension(&menu.dim);
+                // 标点自己存着目标维度的 Y 才能直接用；地图上点的 Y 是这一维的，到对面得重新找落脚点。
+                let known = menu.y_known && menu.waypoint.is_some();
+                teleport([dx, menu.tp_y, dz], target, &current, known);
+            } else {
+                say("末地没有对应的维度");
+            }
+        }
+        4 => {
+            // 删除这个标点。
+            if let Some(name) = menu.waypoint {
+                match waypoints::remove(host, &name) {
+                    Some(gone) => {
+                        let mut st = lock(&STATE);
+                        if st.selected.as_deref() == Some(gone.name.as_str()) {
+                            st.selected = None;
+                        }
+                        drop(st);
+                        say(&format!("已删除 {}", gone.name));
+                    }
+                    None => say("这个标点已经不在了"),
+                }
+            }
+        }
+        _ => {
+            // 传送到这里：点的就是这个维度里的这个坐标。
+            teleport(
+                [menu.world[0], menu.tp_y, menu.world[2]],
+                &menu.dim,
+                &current,
+                menu.y_known,
+            );
+        }
+    }
+}
+
+/// `minecraft:overworld` → `minecraft:the_nether`，反之亦然；末地没有对应维度。
+fn other_dimension(dim: &str) -> &str {
+    match dim {
+        "minecraft:the_nether" => "minecraft:overworld",
+        _ => "minecraft:the_nether",
+    }
+}
+
+/// 传送时 Y 还不知道（目标区块没加载 / 跨维度）时先落的临时高度：
+/// 够高，让客户端在区块加载完成前有足够时间用 `poll_landing` 修正到真正的落脚点。
+const PROVISIONAL_TP_Y: i32 = 100;
+
+/// 还没修正落脚点的传送（区块到了就补一次 `/tp` 到真正的安全高度）。
+struct Landing {
+    x: i32,
+    z: i32,
+    dim: String,
+    ticks: u32,
+}
+
+static LANDING: Mutex<Option<Landing>> = Mutex::new(None);
+
+/// 真的把人传过去：等同玩家自己在聊天栏敲 `/tp`。
+///
+/// 跨维度要先 `/execute in <维度> run ...`，否则服务端会把坐标当成当前维度的。
+/// 命令放进 `PENDING_TP`，由 tick 里带 `&mut` 的宿主发出去（输入钩子只有 `&`）。
+/// `known_y` 为 false 时（地图点到了没加载的区块、或跨维度换算的坐标），
+/// 用临时高度先传，记一笔 `LANDING`，等目标区块加载出高度图再落到地面，免得在半空摔死。
+fn teleport(world: [i32; 3], dim: &str, current: &str, known_y: bool) {
+    let y = if known_y { world[1] } else { PROVISIONAL_TP_Y };
+    let line = if dim == current || current.is_empty() {
+        format!("/tp @s {}.5 {} {}.5", world[0], y, world[2])
+    } else {
+        format!(
+            "/execute in {} run tp @s {}.5 {} {}.5",
+            dim, world[0], y, world[2]
+        )
+    };
+    queue_teleport(line);
+    if !known_y {
+        *lock(&LANDING) = Some(Landing {
+            x: world[0],
+            z: world[2],
+            dim: dim.to_string(),
+            ticks: 0,
+        });
+    }
+    // 传送完就关地图，不然人已经落地了屏幕还盖着。
+    request_close();
+}
+
+/// 0.11.3：传送落地修正。每 tick 看目标列在客户端这边有没有区块数据；
+/// 一拿到高度图/落脚层就补发一次 `/tp @s x y z`（传送本身会清摔落距离，不会摔死）。
+pub(crate) fn poll_landing(host: &mut dyn ClientHost) {
+    let Some(mut land) = lock(&LANDING).take() else {
+        return;
+    };
+    land.ticks += 1;
+    let wait_more = |ticks: u32, limit: u32| -> bool { ticks < limit };
+    let Some(camera) = host.camera() else {
+        if wait_more(land.ticks, 200) {
+            *lock(&LANDING) = Some(land);
+        }
+        return;
+    };
+    if camera.dimension != land.dim {
+        if wait_more(land.ticks, 200) {
+            *lock(&LANDING) = Some(land);
+        }
+        return;
+    }
+    let dx = camera.position[0] - (land.x as f64 + 0.5);
+    let dz = camera.position[2] - (land.z as f64 + 0.5);
+    if dx * dx + dz * dz > 32.0 * 32.0 {
+        // 还没到目的地（或者这一步传送没生效）：最多等 5 秒。
+        if wait_more(land.ticks, 100) {
+            *lock(&LANDING) = Some(land);
+        }
+        return;
+    }
+    let near = camera.position[1].floor() as i32;
+    if let Some(y) = standing_y(host, &land.dim, land.x, land.z, near) {
+        let line = format!("/tp @s {}.5 {} {}.5", land.x, y, land.z);
+        let _ = host.send_chat(&line);
+        return;
+    }
+    if wait_more(land.ticks, 200) {
+        *lock(&LANDING) = Some(land);
+    }
+}
+
+fn say(text: &str) {
+    let mut st = lock(&STATE);
+    let clock = st.frames;
+    st.notice = Some((text.to_string(), clock));
+}
+
+pub(crate) fn mouse_pressed(
+    host: &dyn ClientHost,
+    event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    let screen = [event.screen.rect[2], event.screen.rect[3]];
+    *lock(&LAST_SCREEN) = screen;
+    let point = event.screen.mouse;
+    let button = event.button;
+
+    // 对话框开着：它吃掉全部输入。
+    {
+        let mut st = lock(&STATE);
+        if let Some(dialog) = st.dialog.as_mut() {
+            let swatches = swatch_rects(dialog_rect(screen));
+            for (index, swatch) in swatches.iter().enumerate() {
+                if hit(*swatch, point) {
+                    dialog.color = index;
+                    event.cancelled = true;
+                    return Flow::Cancel;
+                }
+            }
+            let outcome = dialog.widgets.mouse_pressed(host, point, button, event.modifiers);
+            match outcome {
+                Outcome::Pressed(id) if id == dialog.save => {
+                    drop(st);
+                    commit_dialog(host);
+                    event.cancelled = true;
+                    return Flow::Cancel;
+                }
+                Outcome::Pressed(id) if id == dialog.cancel => {
+                    st.dialog = None;
+                }
+                _ => {}
+            }
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+    }
+
+    // 菜单开着：点条目执行，点别处收起。
+    let menu_open = lock(&STATE).menu.is_some();
+    if menu_open {
+        let mut hit_action = None;
+        for (action, rect) in lock(&MENU_HITS).iter() {
+            if hit(*rect, point) {
+                hit_action = Some(*action);
+                break;
+            }
+        }
+        if let Some(action) = hit_action {
+            run_menu(host, action);
+        } else {
+            lock(&STATE).menu = None;
+            lock(&STATE).info = None;
+        }
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if lock(&STATE).info.is_some() {
+        lock(&STATE).info = None;
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+
+    // 右键：直接在这个位置开菜单。
+    if button == 1 {
+        open_menu(host, point);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if button != 0 {
+        return Flow::Continue;
+    }
+
+    // 右上角一列：关闭、标点列表、回到玩家。
+    let side = side_rects(screen);
+    if hit(side[0], point) {
+        request_close();
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(side[1], point) {
+        let mut st = lock(&STATE);
+        st.list_open = !st.list_open;
+        drop(st);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    if hit(side[2], point) {
+        let dim = lock(&STATE).current.clone();
+        if let Some(cache) = lock(&STATE).caches.get_mut(&dim) {
+            cache.follow = true;
+            cache.seeded = false;
+        }
+        say("已回到玩家");
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    // 路点行右侧的删除按钮：触屏删标点（以前只绑键盘 Delete / K，iPad 根本删不掉）。
+    let del = {
+        let dels = lock(&PANEL_DEL);
+        dels.iter()
+            .find(|(_, rect)| hit(*rect, point))
+            .map(|(name, _)| name.clone())
+    };
+    if let Some(name) = del {
+        match waypoints::remove(host, &name) {
+            Some(gone) => {
+                let mut st = lock(&STATE);
+                if st.selected.as_deref() == Some(name.as_str()) {
+                    st.selected = None;
+                }
+                drop(st);
+                say(&format!("已删除 {}", gone.name));
+            }
+            None => say("这个标点已经不在了"),
+        }
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+
+    // 路点列表里的一行、或者地图上的徽标：选中。
+    let picked = {
+        let rows = lock(&PANEL_ROWS);
+        rows.iter()
+            .find(|(_, rect)| hit(*rect, point))
+            .map(|(name, _)| name.clone())
+    }
+    .or_else(|| {
+        let marks = lock(&MARKS);
+        marks
+            .iter()
+            .find(|(_, rect)| hit(*rect, point))
+            .map(|(name, _)| name.clone())
+    });
+    if let Some(name) = picked {
+        // 0.11.3：点标点（面板行或地图徽标）不光选中，还弹出标点菜单——可直接传送。
+        lock(&STATE).selected = Some(name.clone());
+        open_waypoint_menu(host, &name, point);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+
+    if hit(map_rect(screen), point) {
+        // 0.3.0 在这里的一个表达式里连续 lock 了两次 STATE；wasm 的 Mutex
+        // 不可重入，点任意地图坐标都会直接 panic 并停掉整个模组。
+        // 0.6.3：只记按下点，拖不动地图（地图永远以玩家为中心）。
+        let mut st = lock(&STATE);
+        st.drag = Some(Drag {
+            from: point,
+            moved: false,
+        });
+        st.selected = None;
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub(crate) fn mouse_released(
+    host: &dyn ClientHost,
+    event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    {
+        let mut st = lock(&STATE);
+        if let Some(dialog) = st.dialog.as_mut() {
+            let outcome = dialog.widgets.mouse_released(event.button);
+            if outcome.handled() {
+                event.cancelled = true;
+            }
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+    }
+    let tap = {
+        let mut st = lock(&STATE);
+        match st.drag.take() {
+            Some(drag) if !drag.moved => Some(drag.from),
+            _ => None,
+        }
+    };
+    // 触屏没有右键：轻点（没拖动）就是原 mod 的长按/右键菜单。
+    if let Some(point) = tap {
+        open_menu(host, point);
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    {
+        let mut st = lock(&STATE);
+        if let Some(dialog) = st.dialog.as_mut() {
+            let outcome = dialog.widgets.mouse_dragged(host, event.screen.mouse, event.button);
+            if outcome.handled() {
+                event.cancelled = true;
+            }
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        if st.menu.is_some() {
+            return Flow::Continue;
+        }
+        let Some((from, was_moved)) = st.drag.as_ref().map(|drag| (drag.from, drag.moved)) else {
+            return Flow::Continue;
+        };
+        // 0.8.0：手指按住地图划动 = 平移视野（地图跟手走，往左划看东边）。
+        // 0.8.6：起步阈值从 3 像素收到 2 像素，稍微一动就跟手，不用"先按住再拖"。
+        let dx = (event.screen.mouse[0] - from[0]) as f64;
+        let dz = (event.screen.mouse[1] - from[1]) as f64;
+        let moved = was_moved || dx.abs() + dz.abs() > 2.0;
+        if moved {
+            let dim = st.current.clone();
+            if let Some(cache) = st.caches.get_mut(&dim) {
+                let scale = cache.scale.max(0.01);
+                // 屏幕往右拖 → 中心往西移。乘 scale 让地图跟手刚好一个像素一个像素。
+                cache.center_x -= dx * scale;
+                cache.center_z -= dz * scale;
+                cache.follow = false;
+            }
+        }
+        if let Some(drag) = st.drag.as_mut() {
+            drag.moved = moved;
+            drag.from = event.screen.mouse;
+        }
+    }
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    if lock(&STATE).dialog.is_some() {
+        return Flow::Continue;
+    }
+    // 0.6.2：滚轮缩放去掉了，比例固定。滚轮在这里吃掉，别让它去拉背后的视角。
+    event.cancelled = true;
+    Flow::Cancel
+}
+
+pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
+    {
+        let mut st = lock(&STATE);
+        if let Some(dialog) = st.dialog.as_mut() {
+            if event.key == "key.keyboard.escape" {
+                st.dialog = None;
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            let outcome = dialog.widgets.key_pressed(host, event.key, event.modifiers);
+            match outcome {
+                Outcome::Submitted(_) => {
+                    drop(st);
+                    commit_dialog(host);
+                }
+                _ => {
+                    if outcome.handled() {
+                        event.cancelled = true;
+                    }
+                }
+            }
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+    }
+    let mut handled = true;
+    {
+        let mut st = lock(&STATE);
+        match event.key {
+            "key.keyboard.escape" | "key.keyboard.m" => request_close(),
+            "key.keyboard.n" => {
+                drop(st);
+                if let Some(camera) = host.camera() {
+                    let pos = [camera.position[0], camera.position[1], camera.position[2]];
+                    open_dialog(host, pos, camera.dimension.clone());
+                }
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.delete" | "key.keyboard.k" => {
+                let name = st.selected.clone();
+                drop(st);
+                if let Some(name) = name {
+                    waypoints::remove(host, &name);
+                    lock(&STATE).selected = None;
+                    say("标点已删除");
+                }
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.l" => st.list_open = !st.list_open,
+            "key.keyboard.home" => {
+                if let Some(camera) = host.camera() {
+                    let dim = st.current.clone();
+                    let (x, z) = (camera.position[0], camera.position[2]);
+                    if let Some(cache) = st.caches.get_mut(&dim) {
+                        cache.center_x = x;
+                        cache.center_z = z;
+                        cache.follow = true;
+                    }
+                }
+            }
+            _ => handled = false,
+        }
+    }
+    if handled {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+    if !is_open(host) {
+        return Flow::Continue;
+    }
+    let mut st = lock(&STATE);
+    let Some(dialog) = st.dialog.as_mut() else {
+        return Flow::Continue;
+    };
+    let outcome = dialog.widgets.char_typed(host, event.c);
+    if outcome.handled() {
+        event.cancelled = true;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
+/// 地图上那批生物点（世界坐标 x/z + 颜色），小地图也要画一份。
+pub(crate) fn markers() -> Vec<(f64, f64, u32)> {
+    lock(&STATE)
+        .markers
+        .iter()
+        .map(|marker| (marker.x, marker.z, marker.color))
+        .collect()
+}
+
+// ── 色表与明暗 ───────────────────────────────────────────────────
+
+/// 原版地图色：`BlockState::map_color` 给的是这张表的编号。
+fn palette(index: u8) -> u32 {
+    const MAP_COLORS: [u32; 62] = [
+        0, 8368696, 16247203, 13092807, 16711680, 10526975, 10987431, 31744, 16777215, 10791096,
+        9923917, 7368816, 4210943, 9402184, 16776437, 14188339, 11685080, 6724056, 15066419,
+        8375321, 15892389, 5000268, 10066329, 5013401, 8339378, 3361970, 6704179, 6717235, 10040115,
+        1644825, 16445005, 6085589, 4882687, 55610, 8476209, 7340544, 13742497, 10441252, 9787244,
+        7367818, 12223780, 6780213, 10505550, 3746083, 8874850, 5725276, 8014168, 4996700, 4993571,
+        5001770, 9321518, 2430480, 12398641, 9715553, 6035741, 1474182, 3837580, 5647422, 1356933,
+        6579300, 14200723, 8365974,
+    ];
+    MAP_COLORS.get(index as usize).copied().unwrap_or(0)
+}
+
+pub(crate) fn shade_color(rgb: u32, shade: f32) -> u32 {
+    let r = (((rgb >> 16) & 0xFF) as f32 * shade) as u32;
+    let g = (((rgb >> 8) & 0xFF) as f32 * shade) as u32;
+    let b = ((rgb & 0xFF) as f32 * shade) as u32;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
