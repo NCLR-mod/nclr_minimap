@@ -31,7 +31,7 @@ pub(crate) fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEven
     let dim = camera.dimension.as_str();
     let eye = event.view.camera;
     let mut quads: Vec<WorldQuad> = Vec::with_capacity(MAX_BEAMS * SEGMENTS * 2);
-    for point in waypoints::in_dim(dim).iter().take(MAX_BEAMS) {
+    for point in waypoints::visible(host).iter().take(MAX_BEAMS) {
         // 只画和玩家同一维度的柱子，和信标一致。
         let (px, py, pz) = (point.pos[0], point.pos[1], point.pos[2]);
         if (px - eye[0]).abs() > MAX_RANGE || (pz - eye[2]).abs() > MAX_RANGE {
@@ -86,7 +86,7 @@ pub(crate) fn labels(host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) 
     let Some(camera) = host.camera() else {
         return;
     };
-    let points = waypoints::in_dim(camera.dimension.as_str());
+    let points = waypoints::visible(host);
     if points.is_empty() {
         return;
     }

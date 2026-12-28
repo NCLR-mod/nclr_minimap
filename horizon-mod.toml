@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.18.0"
-description = "0.18.0：后台自动记录已探索地图，独立区域持久化与跨维度地图、原版式路点搜索翻页及定位；仅采集客户端收到的区块。"
+version = "0.19.0"
+description = "0.19.0：跨存档地图事务检查点与分区重放，旧档兼容，路点原子保存，避免未落盘地图丢失与串档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

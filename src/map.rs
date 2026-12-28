@@ -45,7 +45,7 @@ use std::sync::{LazyLock, Mutex};
 use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    BlockState, BlockStates, ClientHost, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap,
+    BlockState, BlockStates, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap,
     HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
@@ -133,7 +133,7 @@ const CACHE_CELL_CAP: usize = 120_000;
 const TILE_EDGE:i32=64;
 const TILE_MAGIC:&[u8;8]=b"NCLRTIL1";
 const TILE_CELLS:usize=(TILE_EDGE*TILE_EDGE) as usize;
-const CACHE_CELL_MIN: usize = 64;
+
 
 const TEXT: u32 = 0xFFFF_FFFF;
 const TEXT_DIM: u32 = 0xFFB8_C0C8;
@@ -204,6 +204,7 @@ struct Marker {
 struct Level {
     cells: HashMap<(i32, i32), Cell>,
     dirty_tiles:HashSet<(i32,i32)>,
+    dirty_cells:HashSet<(i32,i32)>,
     legacy_cells:HashSet<(i32,i32)>,
     disk_seen:HashSet<(i32,i32)>,
     /// 还没采的网格点，由近到远（一圈一圈往外排，不排序）。
@@ -233,7 +234,7 @@ impl Level {
     fn new() -> Self {
         Self {
             cells: HashMap::new(),
-            dirty_tiles:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
+            dirty_tiles:HashSet::new(),dirty_cells:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
             cursor: 0,
             built_cx: 0.0,
@@ -269,7 +270,7 @@ impl Level {
 
     /// 整个作废（格子太多时用）：下次按当前视野重排。
     fn clear(&mut self) {
-        self.cells.clear();
+        self.cells.retain(|k,_|self.dirty_cells.contains(k));
         self.pending.clear();
         self.cursor = 0;
         self.missing.clear();
@@ -449,6 +450,10 @@ struct Maps {
     tab_page: usize,
     /// 0.13.0：地图缓存有未落盘改动。
     dirty: bool,
+    recovering: bool,
+    storage_blocked: bool,
+    save_error: bool,
+    flush_cursor: usize,
     /// 0.13.0：当前存档/服务器标识（决定缓存文件名，换世界清空内存地图）。
     world_key: String,
     /// 0.13.0：上一次看到的死亡点（用于自动创建「死亡点」标点）。
@@ -473,6 +478,7 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         dims: Vec::new(),
         tab_page: 0,
         dirty: false,
+        recovering:false,storage_blocked:false,save_error:false,flush_cursor:0,
         world_key: String::new(),
         last_death: None,
         show_waypoints: true,
@@ -572,7 +578,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     if !host.mod_screen_open(MAP_SCREEN) {
         return;
     }
-    ensure_world(host);
+    if !ensure_world(host){return}
     panel_reset(host);
     let camera = host.camera();
     let mut st = lock(&STATE);
@@ -612,15 +618,7 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         open(host);
     }
     if CLOSE.swap(false, Ordering::Relaxed) {
-        ensure_world(host);
-        let (key, dirty) = {
-            let st = lock(&STATE);
-            (st.world_key.clone(), st.dirty)
-        };
-        if dirty && !key.is_empty() {
-            flush_tiles(host,&key,4);
-            save_cache_to(host, &key);
-        }
+        let _=checkpoint_active(host);
         panel_reset(host);
         host.mod_screen_close(MAP_SCREEN);
         let mut st = lock(&STATE);
@@ -735,12 +733,11 @@ fn check_death_waypoint(host: &dyn ClientHost) {
         let st = lock(&STATE);
         st.last_death.as_ref() != Some(&current_key)
     };
-    if !changed {
+    if !changed || !waypoints::active_for(host) {
         return;
     }
-    lock(&STATE).last_death = Some(current_key);
     if waypoints::has_death_near(&dim, pos.x as f64 + 0.5, pos.z as f64 + 0.5) {
-        return;
+        lock(&STATE).last_death=Some(current_key);return;
     }
     if let Some(saved) = waypoints::add_named(
         host,
@@ -749,13 +746,14 @@ fn check_death_waypoint(host: &dyn ClientHost) {
         0xFF_FF_55_55,
         &dim,
     ) {
-        lock(&STATE).notice = Some((format!("已记录{}", saved), 0));
+        let mut st=lock(&STATE);st.last_death=Some(current_key);st.notice = Some((format!("已记录{}", saved), st.frames));
     }
 }
 
 /// 0.13.0：原版每 10 tick 全量 scan_markers 太吃性能，改成
 /// 地图开着且开启「实体显示」才 2 秒扫一次；死亡点标点每 2 秒独立检查。
 pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
+    if !world_ready(host){return}
     let ticks = cfg::ticks();
     if ticks % 40 == 0 {
         check_death_waypoint(host);
@@ -1396,18 +1394,17 @@ fn safe_legacy_cache_name(world_key:&str)->Option<String>{
 
 pub(crate) fn compute_world_key(host: &dyn ClientHost) -> String {
     if let Some(server) = host.client_session().client_server() {
-        if let Some(folder) = server.save_folder {
+        if let Some(folder) = server.save_folder.filter(|s|!s.trim().is_empty()) {
             let hash = fnv1a(folder.as_bytes());
             return format!("sp_{}_{:08x}", compact_key(&folder), hash as u32);
         }
-        if let Some(address) = server.address {
+        if let Some(address) = server.address.filter(|s|!s.trim().is_empty()) {
             return format!("mp_{:016x}", fnv1a(address.as_bytes()));
         }
-        if let Some(name) = server.name {
-            return format!("sp_{:016x}", fnv1a(name.as_bytes()));
-        }
+        // A display name is not a unique identity (two saves may share it).
+        // Unidentified local/memory connections must not share a default archive.
     }
-    "default".to_string()
+    String::new()
 }
 
 struct CacheReader<'a> {
@@ -1454,10 +1451,8 @@ impl<'a> CacheReader<'a> {
             self.ok = false;
             return String::new();
         }
-        self.take(len)
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .unwrap_or("")
-            .to_string()
+        let Some(b)=self.take(len) else{return String::new()};
+        match std::str::from_utf8(b){Ok(x)=>x.to_owned(),Err(_)=>{self.ok=false;String::new()}}
     }
 }
 
@@ -1477,277 +1472,184 @@ fn recompute_shading(level: &mut Level, key: LevelKey) {
     }
 }
 
-fn load_cache(host: &dyn ClientHost, world_key: &str) {
-    let Ok(path) = ConfigPath::new(&cache_file_name(world_key)) else {
-        return;
-    };
-    let bytes=match host.data_files().read(&path){
-        Ok(bytes)=>bytes,
-        Err(_)=>{
-            let Some(name)=safe_legacy_cache_name(world_key)else{return};
-            let Ok(legacy)=ConfigPath::new(&name)else{return};
-            let Ok(bytes)=host.data_files().read(&legacy)else{return};bytes
+// Version 3 is a bounded, atomic write-ahead checkpoint, not a lossy terrain
+// snapshot. The old NCLRMAP2 file remains untouched for migration. A checkpoint
+// containing pixels is replayed to region files before any newer samples are
+// accepted or the checkpoint is replaced with metadata-only state.
+fn state_file_name(world_key: &str) -> String {
+    format!("mapstate_{:016x}.bin", fnv1a(world_key.as_bytes()))
+}
+const STATE_MAGIC: &[u8;8] = b"NCLRMAP3";
+const MAX_ARCHIVE_DIMS: usize = 256;
+const MAX_ARCHIVE_LEVELS: usize = MAX_LEVELS + 4;
+const MAX_CHECKPOINT_CELLS: usize = 32_768;
+const BACKPRESSURE_CELLS: usize = 24_000;
+
+fn dirty_pixels(caches: &HashMap<String, DimCache>) -> usize {
+    caches.values().flat_map(|c| c.levels.values()).map(|l| l.dirty_cells.len()).sum()
+}
+fn put_string(out: &mut Vec<u8>, value: &str) -> Option<()> {
+    if value.len() > 4096 { return None; }
+    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    out.extend_from_slice(value.as_bytes()); Some(())
+}
+fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<Vec<u8>> {
+    if caches.len() > MAX_ARCHIVE_DIMS || dirty_pixels(caches) > MAX_CHECKPOINT_CELLS { return None; }
+    let mut out=Vec::new(); out.extend_from_slice(STATE_MAGIC); put_string(&mut out,world)?;
+    out.extend_from_slice(&(caches.len() as u32).to_le_bytes());
+    for (dim,cache) in caches {
+        put_string(&mut out,dim)?;
+        for v in [cache.center_x,cache.center_z,cache.scale] {out.extend_from_slice(&v.to_le_bytes());}
+        out.push(u8::from(cache.follow));
+        let levels:Vec<_>=cache.levels.iter().filter(|(_,l)|!l.dirty_cells.is_empty()).collect();
+        if levels.len()>MAX_ARCHIVE_LEVELS{return None}
+        out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+        for (&(q,mode,y),level) in levels {
+            out.extend_from_slice(&q.to_le_bytes());out.push(mode);out.extend_from_slice(&y.to_le_bytes());
+            // Every dirty coordinate must have an actual colored sample. Do not
+            // claim checkpoint success if any tracked coordinate is missing.
+            out.extend_from_slice(&(level.dirty_cells.len() as u32).to_le_bytes());
+            for &k in &level.dirty_cells {
+                let cell=level.cells.get(&k).filter(|c|c.color!=0)?;
+                for v in [k.0 as u32,k.1 as u32,cell.y as u32,cell.top as u32,cell.color,cell.biome] {out.extend_from_slice(&v.to_le_bytes());}
+                out.push(cell.sky_light.min(15));out.push(cell.block_light.min(15));out.push(u8::from(level.legacy_cells.contains(&k)));
+            }
         }
-    };
-    let mut reader = CacheReader::new(&bytes);
-    if reader.take(CACHE_MAGIC.len()) != Some(&CACHE_MAGIC[..]) {
-        return;
     }
-    let dim_count = reader.u32() as usize;
-    if dim_count > 64 {
-        return;
-    }
-    let mut loaded: HashMap<String, DimCache> = HashMap::new();
-    let mut extras: Vec<String> = Vec::new();
+    Some(out)
+}
+
+fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,DimCache>> {
+    let mut r=CacheReader::new(bytes);
+    if r.take(8)? != if legacy {CACHE_MAGIC} else {STATE_MAGIC} { return None; }
+    if !legacy && r.string()!=world { return None; }
+    let dim_count=r.u32() as usize;
+    if dim_count>MAX_ARCHIVE_DIMS{return None}
+    let mut loaded=HashMap::new();let mut total=0usize;
     for _ in 0..dim_count {
-        if !reader.ok {
-            return;
-        }
-        let dim = reader.string();
-        let center_x = reader.f64();
-        let center_z = reader.f64();
-        let scale = reader.f64().clamp(MIN_SCALE, MAX_SCALE);
-        let follow = reader.u8() != 0;
-        let level_count = (reader.u32() as usize).min(MAX_LEVELS);
-        let mut cache = DimCache::new();
-        cache.center_x = center_x;
-        cache.center_z = center_z;
-        cache.scale = scale;
-        cache.follow = follow;
-        cache.seeded = true;
+        let dim=r.string();let center_x=r.f64();let center_z=r.f64();let scale=r.f64();let follow=r.u8();
+        let level_count=r.u32() as usize;
+        // Never truncate the declared count: consuming fewer records would
+        // cause the next dimension to be interpreted as terrain bytes.
+        if dim.is_empty()||loaded.contains_key(&dim)||!center_x.is_finite()||!center_z.is_finite()||!scale.is_finite()||follow>1||level_count>MAX_ARCHIVE_LEVELS{return None}
+        let mut cache=DimCache::new();cache.center_x=center_x;cache.center_z=center_z;cache.scale=scale.clamp(MIN_SCALE,MAX_SCALE);cache.follow=follow==1;cache.seeded=true;
         for _ in 0..level_count {
-            let q = reader.i32().max(1);
-            let mode = reader.u8();
-            let layer_y = reader.i32();
-            let count = reader.u32() as usize;
-            if count > CACHE_CELL_CAP * 2 {
-                return;
-            }
+            let q=r.i32();let mode=r.u8();let layer_y=r.i32();let count=r.u32() as usize;
             let key=layer_key(q,mode,layer_y);
-            let mut cells: HashMap<(i32, i32), Cell> = HashMap::with_capacity(count.min(80000));
+            if q<=0||q>4096||mode>1||cache.levels.contains_key(&key){return None}
+            total=total.checked_add(count)?;
+            // Historical writer capped the whole file at 120,000 pixels. Current
+            // writer caps the pending journal separately, not explored terrain.
+            if total>if legacy{CACHE_CELL_CAP}else{MAX_CHECKPOINT_CELLS}{return None}
+            let mut level=Level::new();
             for _ in 0..count {
-                let gx = reader.i32();
-                let gz = reader.i32();
-                let y = reader.i32();
-                let top = reader.i32();
-                let color = reader.u32();
-                let biome = reader.u32();
-                let sky_light = reader.u8();
-                let block_light = reader.u8();
-                if !reader.ok {
-                    return;
-                }
-                if color != 0 {
-                    cells.insert(
-                        (gx, gz),
-                        Cell {
-                            y,
-                            top,
-                            color,
-                            shaded: 0,
-                            biome,
-                            sky_light,
-                            block_light,
-                        },
-                    );
+                let k=(r.i32(),r.i32());let cell=Cell{y:r.i32(),top:r.i32(),color:r.u32(),shaded:0,biome:r.u32(),sky_light:r.u8().min(15),block_light:r.u8().min(15)};
+                let source=if legacy{1}else{r.u8()};
+                if !r.ok||source>1||k.0.abs_diff(0)>30_001_000||k.1.abs_diff(0)>30_001_000||cell.y.abs_diff(0)>100_000||cell.top.abs_diff(0)>100_000||level.cells.contains_key(&k){return None}
+                if cell.color!=0 {
+                    level.cells.insert(k,cell);level.dirty_cells.insert(k);level.dirty_tiles.insert(tile_of(k));
+                    if source==1{level.legacy_cells.insert(k);}
                 }
             }
-            if cells.len() >= CACHE_CELL_MIN {
-                let mut level = Level::new();
-                level.cells = cells;
-                level.dirty_tiles.extend(level.cells.keys().map(|&k|tile_of(k)));
-                level.legacy_cells.extend(level.cells.keys().copied());
-                level.built_cols = -1;
-                level.built_rows = -1;
-                recompute_shading(&mut level, key);
-                if let Some(old)=cache.levels.get_mut(&key){
-                    for (k,c) in level.cells {old.cells.entry(k).or_insert(c);}
-                    old.dirty_tiles.extend(level.dirty_tiles);old.legacy_cells.extend(level.legacy_cells);
-                    recompute_shading(old,key);
-                }else{cache.levels.insert(key,level);}
-            }
+            if !level.cells.is_empty(){recompute_shading(&mut level,key);cache.levels.insert(key,level);}
         }
-        if !reader.ok {
-            return;
-        }
-        if dim.is_empty() {
-            continue;
-        }
-        if !is_vanilla_dim(&dim) && !extras.contains(&dim) {
-            extras.push(dim.clone());
-        }
-        loaded.insert(dim, cache);
+        loaded.insert(dim,cache);
     }
-    if !reader.ok || loaded.is_empty() {
-        return;
-    }
-    let mut st = lock(&STATE);
-    for (dim, cache) in loaded {
-        st.caches.insert(dim, cache);
-    }
-    for dim in extras {
-        if !st.dims.contains(&dim) {
-            st.dims.push(dim);
-        }
-    }
+    if !r.ok||r.pos!=bytes.len(){return None}
+    Some(loaded)
 }
 
-fn save_cache_to(host: &dyn ClientHost, world_key: &str) {
-    if world_key.is_empty() {
-        return;
+// NotFound is the only error that permits creating a new archive. A transient
+// read error or a corrupt existing file must never be replaced with empty data.
+fn optional_file(files:&dyn ConfigFiles,name:&str)->Result<Option<Vec<u8>>,String>{
+    let path=ConfigPath::new(name).map_err(|e|e.to_string())?;
+    match files.read(&path){Ok(b)=>Ok(Some(b)),Err(ConfigFileError::NotFound)=>Ok(None),Err(e)=>Err(e.to_string())}
+}
+fn load_archive(files:&dyn ConfigFiles,world:&str)->Result<(HashMap<String,DimCache>,bool),String>{
+    if let Some(b)=optional_file(files,&state_file_name(world))?{
+        let caches=decode_checkpoint(&b,world,false).ok_or_else(||"地图检查点损坏".to_string())?;
+        let replay=dirty_pixels(&caches)>0;return Ok((caches,replay))
     }
-    let Ok(path) = ConfigPath::new(&cache_file_name(world_key)) else {
-        return;
-    };
-    let mut out: Vec<u8> = Vec::with_capacity(1 << 18);
-    out.extend_from_slice(CACHE_MAGIC);
-    let prepared: Vec<(String, DimCache)> = {
-        let st = lock(&STATE);
-        let mut dims: Vec<String> = st.caches.keys().cloned().collect();
-        dims.sort();
-        let mut list = Vec::new();
-        for dim in dims {
-            let Some(cache) = st.caches.get(&dim) else {
-                continue;
-            };
-            let has_any = cache.levels.iter().any(|(_, level)| {
-                level.cells.values().filter(|c| c.color != 0).count() >= CACHE_CELL_MIN
-            });
-            if !has_any {
-                continue;
-            }
-            let mut copy = DimCache::new();
-            copy.center_x = cache.center_x;
-            copy.center_z = cache.center_z;
-            copy.scale = cache.scale;
-            copy.follow = cache.follow;
-            copy.seeded = cache.seeded;
-            for (key, level) in &cache.levels {
-                let mut small = Level::new();
-                for (grid_key, cell) in &level.cells {
-                    if cell.color != 0 {
-                        small.cells.insert(*grid_key, *cell);
-                    }
-                }
-                if small.cells.len() >= CACHE_CELL_MIN {
-                    copy.levels.insert(*key, small);
-                }
-            }
-            if !copy.levels.is_empty() {
-                list.push((dim, copy));
-            }
-        }
-        list
-    };
-    out.extend_from_slice(&(prepared.len() as u32).to_le_bytes());
-    let mut written = 0usize;
-    for (dim, cache) in &prepared {
-        out.extend_from_slice(&(dim.len() as u32).to_le_bytes());
-        out.extend_from_slice(dim.as_bytes());
-        out.extend_from_slice(&cache.center_x.to_le_bytes());
-        out.extend_from_slice(&cache.center_z.to_le_bytes());
-        out.extend_from_slice(&cache.scale.to_le_bytes());
-        out.push(if cache.follow { 1 } else { 0 });
-        let mut serialized: Vec<(LevelKey, Vec<((i32, i32), Cell)>)> = Vec::new();
-        let mut levels_sorted: Vec<(&LevelKey, &Level)> = cache.levels.iter().collect();
-        levels_sorted.sort_by_key(|(key, _)| (key.1, key.0, key.2));
-        for (key, level) in levels_sorted {
-            if written >= CACHE_CELL_CAP {
-                break;
-            }
-            let room = CACHE_CELL_CAP - written;
-            let mut cells: Vec<((i32, i32), Cell)> = level
-                .cells
-                .iter()
-                .filter(|(_, cell)| cell.color != 0)
-                .take(room)
-                .map(|(k, c)| (*k, *c))
-                .collect();
-            if cells.len() < CACHE_CELL_MIN {
-                continue;
-            }
-            cells.shrink_to_fit();
-            written += cells.len();
-            serialized.push((*key, cells));
-        }
-        out.extend_from_slice(&(serialized.len() as u32).to_le_bytes());
-        for (key, cells) in serialized {
-            out.extend_from_slice(&key.0.to_le_bytes());
-            out.push(key.1);
-            out.extend_from_slice(&key.2.to_le_bytes());
-            out.extend_from_slice(&(cells.len() as u32).to_le_bytes());
-            for ((gx, gz), cell) in cells {
-                out.extend_from_slice(&gx.to_le_bytes());
-                out.extend_from_slice(&gz.to_le_bytes());
-                out.extend_from_slice(&cell.y.to_le_bytes());
-                out.extend_from_slice(&cell.top.to_le_bytes());
-                out.extend_from_slice(&cell.color.to_le_bytes());
-                out.extend_from_slice(&cell.biome.to_le_bytes());
-                out.push(cell.sky_light);
-                out.push(cell.block_light);
-            }
-        }
+    let mut bytes=optional_file(files,&cache_file_name(world))?;
+    if bytes.is_none(){if let Some(name)=safe_legacy_cache_name(world){bytes=optional_file(files,&name)?;}}
+    if let Some(b)=bytes{
+        let caches=decode_checkpoint(&b,world,true).ok_or_else(||"旧版地图快照损坏".to_string())?;
+        // Even an empty old archive is finalized with a version-3 marker.
+        return Ok((caches,true))
     }
-    if let Err(_) = host.data_files().write(&path, &out) {
-        return;
-    }
-    let mut st = lock(&STATE);
-    if st.world_key == world_key {
-        st.dirty = false;
+    Ok((HashMap::new(),false))
+}
+fn load_cache(host:&dyn ClientHost,world:&str){
+    let result=load_archive(host.data_files(),world);
+    let mut st=lock(&STATE);
+    if st.world_key!=world{return}
+    match result{
+        Ok((caches,replay))=>{
+            st.dims=caches.keys().filter(|d|!is_vanilla_dim(d)).cloned().collect();st.dims.sort();
+            st.caches=caches;st.recovering=replay;st.storage_blocked=false;st.save_error=false;
+        }
+        Err(_)=>{st.storage_blocked=true;st.save_error=true;}
     }
 }
+fn write_checkpoint(files:&dyn ConfigFiles,world:&str,caches:&HashMap<String,DimCache>)->bool{
+    let Some(bytes)=encode_checkpoint(world,caches)else{return false};
+    let Ok(path)=ConfigPath::new(&state_file_name(world))else{return false};
+    files.write(&path,&bytes).is_ok()
+}
+// When a checkpoint already exists and is being replayed, it remains the source
+// of truth. Do not overwrite it with a partial replay: a crash can safely replay
+// the original idempotently because no live sampling has been allowed.
+fn checkpoint_active(host:&dyn ClientHost)->bool{
+    let mut st=lock(&STATE);
+    if st.world_key.is_empty()||st.recovering||st.storage_blocked{return true}
+    let pending=dirty_pixels(&st.caches)>0;
+    if !st.dirty&&!pending{return true}
+    let ok=write_checkpoint(host.data_files(),&st.world_key,&st.caches);
+    st.save_error=!ok;
+    if ok{st.dirty=false;st.recovering=pending;}
+    ok
+}
+fn finish_recovery(host:&dyn ClientHost){
+    let mut st=lock(&STATE);
+    if !st.recovering||st.storage_blocked||dirty_pixels(&st.caches)>0{return}
+    let ok=write_checkpoint(host.data_files(),&st.world_key,&st.caches);
+    st.save_error=!ok;
+    if ok{st.recovering=false;st.dirty=false;}
+}
+// Called by lifecycle hooks even if the full-screen map was never opened.
+pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){let _=checkpoint_active(host);}
 
-/// 切存档 / 换服务器：把旧地图落盘，清空内存缓存，再读新世界的磁盘缓存。
-pub(crate) fn ensure_world(host: &dyn ClientHost) {
-    let key = compute_world_key(host);
-    let (old, was_dirty) = {
-        let st = lock(&STATE);
-        if st.world_key == key {
-            return;
-        }
-        (st.world_key.clone(), st.dirty)
-    };
-    if !old.is_empty() && was_dirty {
-        flush_tiles(host, &old, 8);
-        save_cache_to(host, &old);
-    }
+fn world_ready(host:&dyn ClientHost)->bool{
+    let key=compute_world_key(host);let st=lock(&STATE);
+    !key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering
+}
+fn cancel_world_actions(){
+    *lock(&PENDING_TP)=None;*lock(&LANDING)=None;
+    lock(&PANEL_DEL).clear();lock(&PANEL_ROWS).clear();
+}
+/// Resolve on every client tick, not just every twentieth tick: a new world can
+/// render/scan before the next periodic check. Never discard memory until the
+/// pending pixels have an acknowledged atomic checkpoint.
+pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
+    let key=compute_world_key(host);
+    {let st=lock(&STATE);if st.world_key==key{return !key.is_empty()&&!st.storage_blocked&&!st.recovering}}
+    cancel_world_actions();
+    if !checkpoint_active(host){return false}
     {
-        let mut st = lock(&STATE);
-        st.caches.clear();
-        st.dims.clear();
-        st.tab = 0;
-        st.tab_page = 0;
-        st.selected = None;
-        st.menu = None;
-        st.info = None;
-        st.markers.clear();
-        st.last_death = None;
-        st.terrain = Terrain::new();
-        st.dirty = false;
-        st.world_key = key.clone();
+        let mut st=lock(&STATE);
+        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;st.dialog=None;st.drag=None;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
     }
     panel_reset(host);
-    load_cache(host, &key);
+    if key.is_empty(){return false}
+    load_cache(host,&key);
+    world_ready(host)
 }
-
-/// 每 tick 调用：每 20 tick 核对一次世界，每 600 tick 自动保存脏缓存。
-pub(crate) fn persist_tick(host: &mut dyn ClientHost) {
-    let ticks = cfg::ticks();
-    if ticks % 20 == 0 {
-        ensure_world(host);
-    }
-    let world_key=lock(&STATE).world_key.clone();
-    if !world_key.is_empty(){flush_tiles(host,&world_key,1);}
+pub(crate) fn persist_tick(host:&mut dyn ClientHost){
+    let ticks=cfg::ticks();let _=ensure_world(host);
+    let (key,blocked)={let st=lock(&STATE);(st.world_key.clone(),st.storage_blocked)};
+    if !key.is_empty(){if blocked&&ticks%40==0&&compute_world_key(host)==key{load_cache(host,&key);}flush_tiles(host,&key,1);finish_recovery(host);}
     if ticks%4==0{trim_global(&mut lock(&STATE));}
-    if ticks % 600 == 0 {
-        let (dirty, key) = {
-            let st = lock(&STATE);
-            (st.dirty, st.world_key.clone())
-        };
-        if dirty && !key.is_empty() {
-            save_cache_to(host, &key);
-        }
-    }
+    if ticks%600==0{let _=checkpoint_active(host);}
 }
 
 /// 面板里的行高，画和点都得一样。
@@ -1926,6 +1828,12 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let draw = &mut *event.draw;
     let screen = draw.size();
     *lock(&LAST_SCREEN) = screen;
+    if !world_ready(host){
+        draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
+        let hint=if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
+        draw.text(hint,[(screen[0]-draw.text_width(hint))*0.5,screen[1]*0.5],GOLD,true);
+        let close=side_rects(screen)[0];draw.fill(close,0xFF303030);draw.text("关闭",[close[0]+4.,close[1]+6.],TEXT,true);return
+    }
     // 0.6.4：自检用。整帧（采样 + 贴图 + 文字）花了多少毫秒，直接写在屏幕左下角。
     let t0 = host.millis();
     let Some(camera) = host.camera() else {
@@ -1939,6 +1847,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     let cam = camera.position;
     let mut st = lock(&STATE);
+    st.dirty=true; // views and metadata are persisted even when inspecting a different dimension
     st.current = camera.dimension.clone();
     if !is_vanilla_dim(&st.current) && !st.dims.contains(&st.current) {
         let current_dim = st.current.clone();
@@ -1986,7 +1895,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let layer_key=layer_key(q,st.layer_mode,st.layer_y);
 
     trim_global(&mut st);
-    let ram_available=cell_count(&st)<=MAX_RAM_CELLS;
+    let ram_available=cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
     // Lazily restore at most one region per render frame. Dragging should
     // reuse the previous batch instead of starting disk IO while moving.
     if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
@@ -2534,7 +2443,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         (cells, st.terrain.batch.len())
     };
     let ms = host.millis().saturating_sub(t0);
-    let line = format!("格 {} · 面 {} · {} ms", cells, quads, ms);
+    let (pending,failed)={let st=lock(&STATE);(dirty_pixels(&st.caches),st.save_error)};
+    let line = if pending>=BACKPRESSURE_CELLS||failed{format!("地图保存待处理 {} 格 · 保护旧档",pending)}else{format!("格 {} · 面 {} · {} ms", cells, quads, ms)};
     let [_, _, _, mh] = area;
     draw.fill([rx + 4.0, ry + mh - 18.0, draw.text_width(&line) + 10.0, 14.0], 0x90_00_00_00);
     draw.text(&line, [rx + 8.0, ry + mh - 16.0], 0xFF9A_A4_AE, false);
@@ -2890,17 +2800,21 @@ fn probe_host(
 ///
 /// 明暗在写入时算一次就存进 `shaded`：画地形时每个格子只查一次表，
 /// 不用每帧再查两次邻格（0.4.0 每帧几万格 × 三次查表，是超时的另一个原因）。
-fn insert_cell(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Cell) {
+fn insert_cell(level:&mut Level,layer:LevelKey,key:(i32,i32),cell:Cell){
+    insert_cell_inner(level,layer,key,cell,true);
+}
+fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Cell, observed:bool) {
+    if cell.color==0 && level.cells.get(&key).is_some_and(|old|old.color!=0){return}
     let shade = shade_of(level, layer, key, cell.y, cell.top);
     cell.shaded = if cell.color != 0 {
         shade_color(cell.color, shade)
     } else {
         0
     };
-    if cell.color!=0&&level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light){
-        level.dirty_tiles.insert(tile_of(key));
-    }
-    level.legacy_cells.remove(&key);
+    let was_legacy=level.legacy_cells.remove(&key);
+    if observed && cell.color!=0&&(was_legacy||level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light)){
+        level.dirty_cells.insert(key);level.dirty_tiles.insert(tile_of(key));
+    }else if !observed && was_legacy{level.dirty_cells.remove(&key);}
     level.cells.insert(key, cell);
     for neighbour in [(key.0, key.1 + 1), (key.0 + 1, key.1)] {
         let Some(other) = level.cells.get(&neighbour) else {
@@ -3684,6 +3598,8 @@ fn commit_dialog(host: &dyn ClientHost) {
         st.selected = Some(saved);
         let text = if dialog.editing.is_some() { "标点已更新" } else { "标点已保存" };
         st.notice = Some((text.to_string(), clock));
+    } else {
+        lock(&STATE).dialog=Some(dialog);say("标点没有保存，原记录仍保留");
     }
 }
 
@@ -3979,7 +3895,7 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
                         drop(st);
                         say(&format!("已删除 {}", gone.name));
                     }
-                    None => say("这个标点已经不在了"),
+                    None => say("标点未删除（原记录保留）"),
                 }
             }
         }
@@ -4138,6 +4054,10 @@ pub(crate) fn mouse_pressed(
     *lock(&LAST_SCREEN) = screen;
     let point = event.screen.mouse;
     let button = event.button;
+    if !world_ready(host){
+        if hit(side_rects(screen)[0],point){request_close();}
+        event.cancelled=true;return Flow::Cancel;
+    }
 
     // 对话框开着：它吃掉全部输入。
     {
@@ -4369,7 +4289,7 @@ pub(crate) fn mouse_pressed(
                 drop(st);
                 say(&format!("已删除 {}", gone.name));
             }
-            None => say("这个标点已经不在了"),
+            None => say("标点未删除（原记录保留）"),
         }
         event.cancelled = true;
         return Flow::Cancel;
@@ -4420,6 +4340,7 @@ pub(crate) fn mouse_released(
     if !is_open(host) {
         return Flow::Continue;
     }
+    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
@@ -4450,6 +4371,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
     if !is_open(host) {
         return Flow::Continue;
     }
+    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
@@ -4494,6 +4416,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if !is_open(host) {
         return Flow::Continue;
     }
+    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     if lock(&STATE).dialog.is_some() {
         return Flow::Continue;
     }
@@ -4528,6 +4451,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if !is_open(host) {
         return Flow::Continue;
     }
+    if !world_ready(host){if event.key=="key.keyboard.escape"||event.key=="key.keyboard.m"{request_close();}event.cancelled=true;return Flow::Cancel;}
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
     {
         let mut st = lock(&STATE);
@@ -4581,9 +4505,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 let name = st.selected.clone();
                 drop(st);
                 if let Some(name) = name {
-                    waypoints::remove(host, &name);
-                    lock(&STATE).selected = None;
-                    say("标点已删除");
+                    if waypoints::remove(host,&name).is_some(){lock(&STATE).selected=None;say("标点已删除");}else{say("标点未删除（原记录保留）");}
                 }
                 event.cancelled = true;
                 return Flow::Cancel;
@@ -4675,6 +4597,7 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     if !is_open(host) {
         return Flow::Continue;
     }
+    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
     let outcome=if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
     else if st.list_open{drop(st);if let Some(ui)=lock(&PANEL_UI).as_mut(){ui.widgets.char_typed(host,event.c)}else{return Flow::Continue}}
@@ -4746,39 +4669,62 @@ fn tile_decode(bytes:&[u8],tile:(i32,i32))->Option<HashMap<(i32,i32),Cell>>{
   let k=(tile.0.checked_mul(TILE_EDGE)?.checked_add(i%TILE_EDGE)?,tile.1.checked_mul(TILE_EDGE)?.checked_add(i/TILE_EDGE)?);
   let u=|i:usize|u32::from_le_bytes(row[i..i+4].try_into().unwrap());
   let c=Cell{y:u(2)as i32,top:u(6)as i32,color:u(10),shaded:0,biome:u(14),sky_light:row[18].min(15),block_light:row[19].min(15)};
-  if c.color!=0{cells.insert(k,c);}
+  if c.color!=0&&cells.insert(k,c).is_some(){return None}
  }Some(cells)
 }
-fn read_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->HashMap<(i32,i32),Cell>{
- ConfigPath::new(&tile_name(world,dim,key,tile)).ok().and_then(|p|host.data_files().read(&p).ok()).and_then(|b|tile_decode(&b,tile)).unwrap_or_default()
+fn read_tile_files(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->Result<HashMap<(i32,i32),Cell>,String>{
+ match optional_file(files,&tile_name(world,dim,key,tile))?{
+    None=>Ok(HashMap::new()),Some(bytes)=>tile_decode(&bytes,tile).ok_or_else(||"地图分区损坏".to_string())
+ }
 }
 fn merge_tile_cell(cells:&mut HashMap<(i32,i32),Cell>,k:(i32,i32),cell:Cell,legacy:bool){
  if legacy{cells.entry(k).or_insert(cell);}else{cells.insert(k,cell);}
 }
-fn write_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32),level:&Level)->bool{
- let Ok(path)=ConfigPath::new(&tile_name(world,dim,key,tile))else{return false};
- // Merge existing disk pixels, never discard an explored portion just
- // because the player has not revisited that part of this tile.
- let mut merged=read_tile(host,world,dim,key,tile);
+fn write_tile(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,tile:(i32,i32),level:&Level)->Option<HashMap<(i32,i32),Cell>>{
+ let path=ConfigPath::new(&tile_name(world,dim,key,tile)).ok()?;
+ // It is unsafe to equate a corrupt/unreadable file with an unexplored region.
+ let mut merged=read_tile_files(files,world,dim,key,tile).ok()?;
+ // Only pending observations are writes. Clean resident pixels never overwrite
+ // newer observations already recorded by the archive.
  for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
   let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
-  if let Some(c)=level.cells.get(&k).filter(|c|c.color!=0){
-      merge_tile_cell(&mut merged,k,*c,level.legacy_cells.contains(&k));
-  }
+  if !level.dirty_cells.contains(&k){continue}
+  let c=level.cells.get(&k).filter(|c|c.color!=0)?;
+  merge_tile_cell(&mut merged,k,*c,level.legacy_cells.contains(&k));
  }}
- host.data_files().write(&path,&tile_encode(&merged,tile)).is_ok()
+ files.write(&path,&tile_encode(&merged,tile)).ok()?;
+ Some(merged)
+}
+fn acknowledge_tile(level:&mut Level,key:LevelKey,tile:(i32,i32),saved:&HashMap<(i32,i32),Cell>){
+ level.dirty_tiles.remove(&tile);
+ for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
+  let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
+  // In a migrated overlap the on-disk tile won. Replace the old preview in RAM
+  // too, rather than clearing the legacy marker and showing a stale color.
+  if level.legacy_cells.contains(&k){if let Some(c)=saved.get(&k){insert_cell_inner(level,key,k,*c,false);}}
+  level.dirty_cells.remove(&k);level.legacy_cells.remove(&k);
+ }}
 }
 fn flush_tiles(host:&dyn ClientHost,world:&str,max:usize){
  let start=host.millis();let mut st=lock(&STATE);
- if st.world_key!=world{return}
- let mut done=0;
- for (dim,cache) in &mut st.caches{for (&key,level) in &mut cache.levels{
-  while let Some(tile)=level.dirty_tiles.iter().next().copied(){
-   if done>=max||(done>0&&host.millis().saturating_sub(start)>=8){return}
-   if !write_tile(host,world,dim,key,tile,level){return}
-   level.dirty_tiles.remove(&tile);for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{level.legacy_cells.remove(&(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z));}}done+=1;
+ if st.world_key!=world||st.storage_blocked{return}
+ // Rotate to avoid a single failed region starving unrelated regions. Do not
+ // hold a list of all pixel data or attempt more than the normal frame budget.
+ let mut tried=0;let mut failed=false;
+ for i in 0..max{
+  if tried>0&&host.millis().saturating_sub(start)>=8{break}
+  let len:usize=st.caches.values().flat_map(|c|c.levels.values()).map(|l|l.dirty_tiles.len()).sum();
+  if len==0{break}
+  let index=st.flush_cursor.wrapping_add(i)%len;
+  let Some((dim,key,tile))=st.caches.iter().flat_map(|(d,c)|c.levels.iter().map(move |(&k,l)|(d,k,l))).scan(index,|skip,(d,k,l)|{
+    if *skip>=l.dirty_tiles.len(){*skip-=l.dirty_tiles.len();Some(None)}else{let t=l.dirty_tiles.iter().nth(*skip).copied();Some(t.map(|t|(d.clone(),k,t)))}
+  }).flatten().next()else{break};tried+=1;
+  if let Some(level)=st.caches.get_mut(&dim).and_then(|c|c.levels.get_mut(&key)){
+   if let Some(saved)=write_tile(host.data_files(),world,&dim,key,tile,level){acknowledge_tile(level,key,tile,&saved);}else{failed=true;}
   }
- }}
+ }
+ st.flush_cursor=st.flush_cursor.wrapping_add(tried);
+ st.save_error=failed;
 }
 fn can_open_layer(cache:&DimCache,key:LevelKey)->bool{
  cache.levels.contains_key(&key)||cache.levels.len()<MAX_LEVELS+4||cache.levels.values().any(|v|v.dirty_tiles.is_empty())
@@ -4812,11 +4758,10 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
  missing.sort_unstable_by_key(|t|(t.0-center.0).pow(2)+(t.1-center.1).pow(2));
  for tile in missing.into_iter().take(budget){
   if level.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL{break}
+  let Ok(data)=read_tile_files(host.data_files(),world,dim,key,tile)else{continue};
   level.disk_seen.insert(tile);
-  let data=read_tile(host,world,dim,key,tile);let dirty=level.dirty_tiles.contains(&tile);
   if data.is_empty(){continue}
-  for(k,c)in data{if !level.cells.contains_key(&k)||level.legacy_cells.contains(&k){insert_cell(level,key,k,c);}}
-  if !dirty{level.dirty_tiles.remove(&tile);}
+  for(k,c)in data{if !level.cells.contains_key(&k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
   level.built_cols=-1;
  }
 }
@@ -4825,7 +4770,7 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let Some(dim)=world.dimension().id(host)else{return};let Some(pos)=p.entity().position(host)else{return};
  if pos.iter().any(|x|!x.is_finite()){return}
  let mut st=lock(&STATE);if st.world_key.is_empty(){return}
- trim_global(&mut st);if cell_count(&st)>MAX_RAM_CELLS{return}
+ trim_global(&mut st);if cell_count(&st)>MAX_RAM_CELLS||dirty_pixels(&st.caches)>=BACKPRESSURE_CELLS{return}
  let world_key=st.world_key.clone();st.current=dim.clone();
  if !st.dims.contains(&dim){st.dims.push(dim.clone());}
  let cache=st.caches.entry(dim.clone()).or_insert_with(DimCache::new);
@@ -4904,5 +4849,75 @@ fn trim_global(st:&mut Maps){
  for(_,_,dim,key,count)in candidates{
   if total<=MAX_RAM_CELLS*3/4{break}
   if let Some(cache)=st.caches.get_mut(&dim){cache.levels.remove(&key);total=total.saturating_sub(count);}
+ }
+}
+
+#[cfg(test)]
+mod archive_transaction_tests {
+ use super::*;
+ use std::cell::{Cell as Flag, RefCell};
+ use mod_api::{ConfigEntry,ConfigStat};
+ #[derive(Default)]
+ struct Files { data: RefCell<HashMap<String,Vec<u8>>>, fail_read:Flag<bool>, fail_write:Flag<bool> }
+ impl ConfigFiles for Files {
+  fn read(&self,p:&ConfigPath)->Result<Vec<u8>,ConfigFileError>{if self.fail_read.get(){return Err(ConfigFileError::Io("read failure".into()))}self.data.borrow().get(&String::from(p)).cloned().ok_or(ConfigFileError::NotFound)}
+  fn write(&self,p:&ConfigPath,b:&[u8])->Result<(),ConfigFileError>{if self.fail_write.get(){return Err(ConfigFileError::Io("disk full".into()))}self.data.borrow_mut().insert(String::from(p),b.to_vec());Ok(())}
+  fn list(&self,_:&ConfigPath,_:Option<&str>,_:u32)->Result<Vec<ConfigEntry>,ConfigFileError>{Ok(vec![])}
+  fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
+  fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("archive must not delete user files")}
+ }
+ const A:&str="sp_world_a_1234";const B:&str="sp_world_b_5678";const D:&str="minecraft:overworld";const E:&str="minecraft:the_end";
+ fn c(color:u32)->Cell{Cell{y:70,top:71,color,biome:0xffeeffff,sky_light:15,block_light:6,..Default::default()}}
+ fn legacy_file(world:&str,dimensions:usize,layers:usize)->Vec<u8>{
+  let _=world;let mut out=CACHE_MAGIC.to_vec();out.extend_from_slice(&(dimensions as u32).to_le_bytes());
+  for i in 0..dimensions{let dim=if i==0{D}else{E};put_string(&mut out,dim).unwrap();for v in [1.,2.,1.0_f64]{out.extend_from_slice(&v.to_le_bytes());}out.push(1);out.extend_from_slice(&(layers as u32).to_le_bytes());
+   for j in 0..layers{out.extend_from_slice(&((j+1)as i32).to_le_bytes());out.push(0);out.extend_from_slice(&0i32.to_le_bytes());out.extend_from_slice(&1u32.to_le_bytes());
+    for v in [i as u32,j as u32,70,71,0xffaa0000+j as u32,0xff123456]{out.extend_from_slice(&v.to_le_bytes());}out.extend_from_slice(&[15,3]);
+   }
+  }out
+ }
+ #[test] fn legacy_eight_layers_keep_following_dimension_and_small_samples(){
+  let old=legacy_file(A,2,MAX_ARCHIVE_LEVELS);let loaded=decode_checkpoint(&old,A,true).unwrap();
+  assert_eq!(loaded[D].levels.len(),8);assert_eq!(loaded[E].levels.len(),8);assert_eq!(loaded[E].levels[&(8,0,0)].cells[&(1,7)].color,0xffaa0007);
+  assert_eq!(dirty_pixels(&loaded),16);assert!(decode_checkpoint(&old[..old.len()-1],A,true).is_none());
+  assert!(decode_checkpoint(&legacy_file(A,2,9),A,true).is_none());
+ }
+ #[test] fn checkpoint_round_trip_only_pending_pixels_and_exact_world(){
+  let mut caches=HashMap::new();let mut cache=DimCache::new();cache.center_x=42.;let mut level=Level::new();let k=(1,0,0);
+  insert_cell(&mut level,k,(-65,63),c(0xff111111));insert_cell(&mut level,k,(130,-2),c(0xff222222));
+  level.legacy_cells.insert((130,-2));insert_cell_inner(&mut level,k,(10,10),c(0xff333333),false);cache.levels.insert(k,level);caches.insert(D.to_string(),cache);
+  let bytes=encode_checkpoint(A,&caches).unwrap();let v=decode_checkpoint(&bytes,A,false).unwrap();let l=&v[D].levels[&k];
+  assert_eq!(dirty_pixels(&v),2);assert_eq!(v[D].center_x,42.);assert!(!l.cells.contains_key(&(10,10)));
+  assert!(l.legacy_cells.contains(&(130,-2)));assert!(!l.legacy_cells.contains(&(-65,63)));
+  assert!(decode_checkpoint(&bytes,B,false).is_none());assert!(decode_checkpoint(&bytes[..bytes.len()-1],A,false).is_none());
+ }
+ #[test] fn failed_checkpoint_and_failed_merge_preserve_all_prior_bytes_and_pending(){
+  let f=Files::default();let k=(1,0,0);let tile=(0,0);let mut l=Level::new();let pt=(2,3);insert_cell(&mut l,k,pt,c(0xff010101));
+  let path=ConfigPath::new(&tile_name(A,D,k,tile)).unwrap();let mut disk=HashMap::new();disk.insert((20,20),c(0xff999999));f.write(&path,&tile_encode(&disk,tile)).unwrap();let before=f.read(&path).unwrap();
+  f.fail_write.set(true);assert!(write_tile(&f,A,D,k,tile,&l).is_none());assert_eq!(f.read(&path).unwrap(),before);assert!(l.dirty_cells.contains(&pt));
+  f.fail_write.set(false);f.fail_read.set(true);assert!(write_tile(&f,A,D,k,tile,&l).is_none());f.fail_read.set(false);assert_eq!(f.read(&path).unwrap(),before);
+  f.write(&path,b"corrupt").unwrap();assert!(write_tile(&f,A,D,k,tile,&l).is_none());assert_eq!(f.read(&path).unwrap(),b"corrupt");
+  let mut caches=HashMap::new();let mut cache=DimCache::new();cache.levels.insert(k,l);caches.insert(D.into(),cache);
+  assert!(write_checkpoint(&f,A,&caches));let p=ConfigPath::new(&state_file_name(A)).unwrap();let original=f.read(&p).unwrap();
+  f.fail_write.set(true);assert!(!write_checkpoint(&f,A,&HashMap::new()));assert_eq!(f.read(&p).unwrap(),original);
+ }
+ #[test] fn replay_is_idempotent_respects_legacy_and_checkpoint_clear(){
+  let f=Files::default();let k=(1,0,0);let tile=(0,0);let old=legacy_file(A,2,8);f.write(&ConfigPath::new(&cache_file_name(A)).unwrap(),&old).unwrap();
+  let (mut caches,replay)=load_archive(&f,A).unwrap();assert!(replay);
+  let new_pt=(2,3);let stale_pt=(0,0);let l=caches.get_mut(D).unwrap().levels.get_mut(&k).unwrap();insert_cell(l,k,new_pt,c(0xff252525));
+  let mut disk=HashMap::new();disk.insert(stale_pt,c(0xff777777));disk.insert((20,20),c(0xff999999));
+  f.write(&ConfigPath::new(&tile_name(A,D,k,tile)).unwrap(),&tile_encode(&disk,tile)).unwrap();
+  assert!(write_checkpoint(&f,A,&caches));
+  // Crash after a partially replayed region: the checkpoint remains intact.
+  let (mut replayed,waiting)=load_archive(&f,A).unwrap();assert!(waiting);let l=replayed.get_mut(D).unwrap().levels.get_mut(&k).unwrap();
+  let saved=write_tile(&f,A,D,k,tile,l).unwrap();assert_eq!(saved[&stale_pt].color,0xff777777);assert_eq!(saved[&new_pt].color,0xff252525);assert_eq!(saved[&(20,20)].color,0xff999999);
+  acknowledge_tile(l,k,tile,&saved);assert_eq!(l.cells[&stale_pt].color,0xff777777);assert!(l.dirty_cells.is_empty());
+  let (mut all,again)=load_archive(&f,A).unwrap();assert!(again);for (dim,cache) in &mut all{for (&key,level) in &mut cache.levels{let tiles:Vec<_>=level.dirty_tiles.iter().copied().collect();for t in tiles{let merged=write_tile(&f,A,dim,key,t,level).unwrap();acknowledge_tile(level,key,t,&merged);}}}
+  assert_eq!(dirty_pixels(&all),0);assert!(write_checkpoint(&f,A,&all));let(restored,waiting)=load_archive(&f,A).unwrap();assert!(!waiting);assert_eq!(dirty_pixels(&restored),0);
+  assert_eq!(f.read(&ConfigPath::new(&cache_file_name(A)).unwrap()).unwrap(),old);let (other,pending)=load_archive(&f,B).unwrap();assert!(other.is_empty()&&!pending);
+ }
+ #[test] fn disk_reads_are_not_new_observations_and_zero_probe_does_not_drop_pending(){
+  let mut l=Level::new();let k=(1,0,0);let p=(1,1);insert_cell_inner(&mut l,k,p,c(0xff010101),false);assert!(l.dirty_cells.is_empty());
+  insert_cell(&mut l,k,p,c(0xff020202));assert!(l.dirty_cells.contains(&p));insert_cell(&mut l,k,p,Cell::default());assert_eq!(l.cells[&p].color,0xff020202);assert!(l.dirty_cells.contains(&p));
  }
 }

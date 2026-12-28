@@ -10,13 +10,13 @@
 //!
 //! 名字里出现 `|` 会把它换成 `_`（写的时候就换），所以读回来不用再转义。
 //! 0.16.0 及以前的全局 `config/nclr_minimap/waypoints.txt` 会在升级后首次进入世界时
-//! 自动迁到该存档自己的文件，随后删除旧文件，不再让所有存档共用一份标点。
+//! 旧版全局文件没有明确归属，0.19.0 保留原样，避免将旧路点错误分配给任意存档。
 //!
 //! 0.6.0 起 Y 层级是有意义的：建标点时可以填任意一层（看地下矿洞时标那一层）。
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use mod_api::{ClientHost, ConfigPath};
+use mod_api::{ClientHost, ConfigFileError, ConfigFiles, ConfigPath};
 
 /// 路点：只在自己那一维显示。
 #[derive(Clone)]
@@ -39,30 +39,14 @@ static ACTIVE_KEY: Mutex<String> = Mutex::new(String::new());
 /// 加路点时轮流用的颜色。
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// 0.15.x 及以前的全局路点文件（所有存档共用，会串档）。0.17.0 起只在首次迁移时读一次。
-const UI_PATH: &str = "nclr_minimap/waypoints.txt";
 
 /// 0.17.0：每个存档/服务器一个路点文件，文件名由世界键（存档文件夹名 / 服务器地址）派生。
-fn scoped_path(host: &dyn ClientHost) -> Option<ConfigPath> {
-    let key = crate::map::compute_world_key(host);
-    if key.is_empty() {
-        return None;
-    }
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    ConfigPath::new(&format!("nclr_minimap/waypoints_{}.txt", safe)).ok()
+fn scoped_path(key:&str)->Option<ConfigPath>{
+    if key.is_empty()||key.len()>64||!key.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-'){return None}
+    ConfigPath::new(&format!("nclr_minimap/waypoints_{}.txt",key)).ok()
 }
 
-fn parse_points(text: &str) -> Vec<Waypoint> {
+fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -72,15 +56,9 @@ fn parse_points(text: &str) -> Vec<Waypoint> {
         let mut parts = line.split('|');
         let (Some(name), Some(x), Some(y), Some(z)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (Ok(x), Ok(y), Ok(z)) = (x.parse::<f64>(), y.parse::<f64>(), z.parse::<f64>()) else {
-            continue;
-        };
-        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-            continue;
-        }
+        else {return None};
+        let (Ok(x), Ok(y), Ok(z)) = (x.parse::<f64>(), y.parse::<f64>(), z.parse::<f64>()) else {return None};
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {return None}
         let color = parts
             .next()
             .and_then(|raw| u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16).ok())
@@ -103,7 +81,7 @@ fn parse_points(text: &str) -> Vec<Waypoint> {
             icon,
         });
     }
-    out
+    Some(out)
 }
 
 fn render_points(list: &[Waypoint]) -> String {
@@ -149,71 +127,45 @@ fn dimension(host: &dyn ClientHost) -> String {
     host.dimension().to_string()
 }
 
-/// 0.17.0：核对当前存档/服务器的世界键；换了世界就立刻换读对应存档的路点文件。
-/// 每次 tick 都可以调（键没变时只做一次字符串比较，不读盘）。
-pub(crate) fn ensure(host: &dyn ClientHost) {
-    let key = crate::map::compute_world_key(host);
-    if key.is_empty() {
-        return;
-    }
-    {
-        let active = lock(&ACTIVE_KEY);
-        if *active == key {
-            return;
-        }
-    }
-    let Some(path) = scoped_path(host) else {
-        return;
-    };
-    let files = host.config_files();
-    let list = match files.read(&path) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            parse_points(&text)
-        }
-        Err(_) => {
-            // 这个存档还没有自己的路点文件：把 0.16.0 及以前的全局 waypoints.txt 迁进来一次。
-            match ConfigPath::new(UI_PATH).ok().and_then(|p| files.read(&p).ok()) {
-                Some(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    let migrated = parse_points(&text);
-                    // 先写入当前存档自己的文件；写成功后才删掉全局旧文件，
-                    // 这样别的存档不会继承，失败时也不会丢数据。
-                    if files.write(&path, render_points(&migrated).as_bytes()).is_ok() {
-                        if let Ok(old) = ConfigPath::new(UI_PATH) {
-                            let _ = files.delete(&old);
-                        }
-                    }
-                    migrated
-                }
-                None => Vec::new(),
-            }
-        }
-    };
-    {
-        let mut list_guard = lock(&LIST);
-        *list_guard = list;
-        NEXT.store(list_guard.len() % COLORS.len(), Ordering::Relaxed);
-    }
-    {
-        let mut active = lock(&ACTIVE_KEY);
-        *active = key;
+/// Identified world only. If its scoped file is unreadable, neither old-world
+/// points nor an empty writable replacement may be exposed. A pre-0.17 global
+/// file has no unambiguous owner; retain it untouched instead of assigning it
+/// to whichever world happens to be entered first.
+fn read_points(files:&dyn ConfigFiles,key:&str)->Option<Vec<Waypoint>>{
+    let path=scoped_path(key)?;
+    match files.read(&path){
+        Ok(bytes)=>parse_points(std::str::from_utf8(&bytes).ok()?),
+        Err(ConfigFileError::NotFound)=>Some(Vec::new()),Err(_)=>None,
     }
 }
-
-fn save(host: &dyn ClientHost) {
-    let Some(path) = scoped_path(host) else {
-        return;
-    };
-    let list = lock(&LIST);
-    let text = render_points(&list);
-    let _ = host.config_files().write(&path, text.as_bytes());
+pub(crate) fn ensure(host:&dyn ClientHost)->bool{
+    let key=crate::map::compute_world_key(host);
+    if !key.is_empty()&&*lock(&ACTIVE_KEY)==key{return true}
+    *lock(&ACTIVE_KEY)=String::new();lock(&LIST).clear();NEXT.store(0,Ordering::Relaxed);
+    if key.is_empty(){return false}
+    let Some(list)=read_points(host.config_files(),&key)else{return false};
+    NEXT.store(list.len()%COLORS.len(),Ordering::Relaxed);*lock(&LIST)=list;*lock(&ACTIVE_KEY)=key;true
+}
+pub(crate) fn active_for(host:&dyn ClientHost)->bool{
+    let key=crate::map::compute_world_key(host);!key.is_empty()&&*lock(&ACTIVE_KEY)==key
+}
+// Atomically replace the scoped file first. A failed write leaves the visible
+// in-memory list and prior on-disk list unchanged, so a failed edit is not
+// reported as saved. ConfigFiles::write is guaranteed atomic by the engine.
+fn transact<T>(files:&dyn ConfigFiles,key:&str,list:&mut Vec<Waypoint>,change:impl FnOnce(&mut Vec<Waypoint>)->Option<T>)->Option<T>{
+    let path=scoped_path(key)?;let mut staged=list.clone();let result=change(&mut staged)?;
+    files.write(&path,render_points(&staged).as_bytes()).ok()?;*list=staged;Some(result)
+}
+fn edit<T>(host:&dyn ClientHost,change:impl FnOnce(&mut Vec<Waypoint>)->Option<T>)->Option<T>{
+    if !ensure(host){return None}let key=crate::map::compute_world_key(host);
+    if key.is_empty()||*lock(&ACTIVE_KEY)!=key{return None}
+    transact(host.config_files(),&key,&mut lock(&LIST),change)
 }
 
 /// 当前维度该显示的路点（角落小地图用）。
 pub(crate) fn visible(host: &dyn ClientHost) -> Vec<Waypoint> {
-    let dim = dimension(host);
-    in_dim(&dim)
+    if !active_for(host){return Vec::new()}
+    in_dim(&dimension(host))
 }
 
 /// 某一维度该显示的路点：同名维度 + 没写维度的（大地图按标签页取）。
@@ -265,33 +217,14 @@ pub(crate) fn add_named_icon(
     dim: &str,
     icon: u8,
 ) -> Option<String> {
-    let clean: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(28)
-        .collect();
-    let base = if clean.trim().is_empty() {
-        format!("标点 {}", count() + 1)
-    } else {
-        clean.trim().to_string()
-    };
-    // 重名就往后加编号，免得点面板选错。
-    let mut name = base.clone();
-    let mut suffix = 2;
-    while lock(&LIST).iter().any(|point| point.name == name) {
-        name = format!("{base} {suffix}");
-        suffix += 1;
-    }
-    let point = Waypoint {
-        name: name.clone(),
-        pos,
-        color,
-        dim: dim.to_string(),
-        icon: icon % ICON_NAMES.len() as u8,
-    };
-    lock(&LIST).push(point);
-    save(host);
-    Some(name)
+    if !pos.iter().all(|v|v.is_finite())||dim.contains(['|','\n','\r']){return None}
+    edit(host,|list|{
+        let clean:String=name.chars().filter(|c|!c.is_control()).take(28).collect::<String>().replace('|',"_");
+        let base=if clean.trim().is_empty(){format!("标点 {}",list.len()+1)}else{clean.trim().to_owned()};
+        let mut name=base.clone();let mut suffix=2;
+        while list.iter().any(|p|p.name==name){name=format!("{base} {suffix}");suffix+=1;}
+        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8});Some(name)
+    })
 }
 
 /// 0.12.0：编辑已有标点（改名、改坐标、换色、换维度）。
@@ -304,49 +237,19 @@ pub(crate) fn update(
     dim: &str,
     icon: u8,
 ) -> Option<String> {
-    let clean: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(28)
-        .collect();
-    let base = if clean.trim().is_empty() {
-        old_name.to_string()
-    } else {
-        clean.trim().to_string()
-    };
-    let mut list = lock(&LIST);
-    let index = list.iter().position(|point| point.name == old_name)?;
-    let mut final_name = base.clone();
-    let mut suffix = 2;
-    while list
-        .iter()
-        .enumerate()
-        .any(|(i, point)| i != index && point.name == final_name)
-    {
-        final_name = format!("{base} {suffix}");
-        suffix += 1;
-    }
-    let point = &mut list[index];
-    point.name = final_name.clone();
-    point.pos = pos;
-    point.color = color;
-    point.dim = dim.to_string();
-    point.icon = icon % ICON_NAMES.len() as u8;
-    drop(list);
-    save(host);
-    Some(final_name)
+    if !pos.iter().all(|v|v.is_finite())||dim.contains(['|','\n','\r']){return None}
+    edit(host,|list|{
+        let clean:String=name.chars().filter(|c|!c.is_control()).take(28).collect::<String>().replace('|',"_");
+        let base=if clean.trim().is_empty(){old_name.to_owned()}else{clean.trim().to_owned()};
+        let index=list.iter().position(|p|p.name==old_name)?;let mut final_name=base.clone();let mut suffix=2;
+        while list.iter().enumerate().any(|(i,p)|i!=index&&p.name==final_name){final_name=format!("{base} {suffix}");suffix+=1;}
+        let p=&mut list[index];p.name=final_name.clone();p.pos=pos;p.color=color;p.dim=dim.to_owned();p.icon=icon%ICON_NAMES.len()as u8;Some(final_name)
+    })
 }
 
 /// 0.14.0：轮换标点图标（Xaero 路点图标样式），返回新的图标编号。
 pub(crate) fn cycle_icon(host: &dyn ClientHost, name: &str) -> Option<u8> {
-    let icon = {
-        let mut list = lock(&LIST);
-        let point = list.iter_mut().find(|point| point.name == name)?;
-        point.icon = (point.icon + 1) % ICON_NAMES.len() as u8;
-        point.icon
-    };
-    save(host);
-    Some(icon)
+    edit(host,|list|{let p=list.iter_mut().find(|p|p.name==name)?;p.icon=(p.icon+1)%ICON_NAMES.len() as u8;Some(p.icon)})
 }
 
 /// 在脚下记一个路点，返回它的名字（给聊天栏报用）。
@@ -375,10 +278,31 @@ pub(crate) fn find(name: &str) -> Option<Waypoint> {
 
 /// 按名字删一个，返回删掉的那个。
 pub(crate) fn remove(host: &dyn ClientHost, name: &str) -> Option<Waypoint> {
-    let mut list = lock(&LIST);
-    let index = list.iter().position(|point| point.name == name)?;
-    let gone = list.remove(index);
-    drop(list);
-    save(host);
-    Some(gone)
+    edit(host,|list|{let index=list.iter().position(|p|p.name==name)?;Some(list.remove(index))})
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;use mod_api::{ConfigEntry,ConfigStat};use std::cell::{Cell,RefCell};use std::collections::HashMap;
+ #[derive(Default)]struct Files{data:RefCell<HashMap<String,Vec<u8>>>,fail:Cell<bool>,read_error:Cell<bool>}
+ impl ConfigFiles for Files{
+  fn read(&self,p:&ConfigPath)->Result<Vec<u8>,ConfigFileError>{if self.read_error.get(){return Err(ConfigFileError::Io("read error".into()))}self.data.borrow().get(&String::from(p)).cloned().ok_or(ConfigFileError::NotFound)}
+  fn write(&self,p:&ConfigPath,b:&[u8])->Result<(),ConfigFileError>{if self.fail.get(){return Err(ConfigFileError::Io("disk full".into()))}self.data.borrow_mut().insert(String::from(p),b.to_vec());Ok(())}
+  fn list(&self,_:&ConfigPath,_:Option<&str>,_:u32)->Result<Vec<ConfigEntry>,ConfigFileError>{Ok(vec![])}
+  fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
+  fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("must not delete unscoped archive")}
+ }
+ fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4}}
+ #[test]fn failed_waypoint_write_rolls_back_memory_and_disk(){
+  let f=Files::default();let key="sp_A_1234";let other="sp_B_5678";let mut list=vec![point("Home")];
+  let path=scoped_path(key).unwrap();f.write(&path,render_points(&list).as_bytes()).unwrap();let original=f.read(&path).unwrap();
+  f.fail.set(true);assert!(transact(&f,key,&mut list,|l|{l.clear();Some(())}).is_none());assert_eq!(list.len(),1);assert_eq!(f.read(&path).unwrap(),original);
+  f.fail.set(false);assert!(transact(&f,key,&mut list,|l|{l.push(point("Mine"));Some(())}).is_some());assert_eq!(read_points(&f,key).unwrap().len(),2);assert!(read_points(&f,other).unwrap().is_empty());
+ }
+ #[test]fn unreadable_waypoint_file_is_not_empty_and_legacy_owner_is_not_guessed(){
+  let f=Files::default();let global=ConfigPath::new("nclr_minimap/waypoints.txt").unwrap();let data=render_points(&[point("Unidentified home")]);f.write(&global,data.as_bytes()).unwrap();
+  let key="mp_1234";assert!(read_points(&f,key).unwrap().is_empty());assert_eq!(f.read(&global).unwrap(),data.as_bytes());
+  let p=scoped_path(key).unwrap();f.write(&p,b"broken").unwrap();assert!(read_points(&f,key).is_none());assert_eq!(f.read(&p).unwrap(),b"broken");
+  f.read_error.set(true);assert!(read_points(&f,key).is_none());assert!(scoped_path("").is_none());assert!(scoped_path("../../unrelated").is_none());
+ }
 }

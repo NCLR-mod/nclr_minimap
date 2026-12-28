@@ -16,7 +16,7 @@ mod map;
 mod waypoints;
 
 use mod_api::{
-    ClientHost, ClientTickPreEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext,
+    ClientHost, ClientTickPreEvent, ClientLevelUnloadEvent, ClientStoppingEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext,
     KeyRegistration, Minimap, MinimapEvent, Registrar, RegistrationContext, RenderGuiPostEvent, ScreenCharTypedPreEvent,
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
@@ -41,16 +41,17 @@ impl Hooks for MinimapMod {
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         cfg::tick(host);
         // 上一帧里按下的「关闭」在这里真正关屏幕。
+        // Persist/session switch before actions even in menus. With pending
+        // archive recovery, allow the close button but never sample the new world
+        // into the old world's archive or send a deferred old-world teleport.
+        map::persist_tick(host);
         map::poll_close(host);
+        waypoints::ensure(host);
         if !host.playing() {
             return;
         }
-        // 0.17.0：标点按存档/服务器分开存取，必须等进入世界拿到 client_server 后再核对世界键。
-        waypoints::ensure(host);
-        // 传送后目标区块才加载出来时，落回真正的安全高度（0.11.3）。
+        // Deferred coordinates are valid only for the matching world.
         map::poll_landing(host);
-        // 0.13.0：地图持久化（每 20 tick 核对存档、600 tick 自动存脏缓存）+ 低频雷达/死亡点标点。
-        map::persist_tick(host);
         let mobs = cfg::cfg().mobs;
         map::tick_scan(host, mobs);
         // 地图菜单里点的「传送」：输入钩子只有 `&dyn ClientHost`（发不了聊天），
@@ -77,6 +78,13 @@ impl Hooks for MinimapMod {
         // if cfg::ticks() % 10 == 0 {
         //     map::scan_markers(host);
         // }
+    }
+
+    fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
+        map::checkpoint_lifecycle(host);
+    }
+    fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
+        map::checkpoint_lifecycle(host);
     }
 
     /// 角落小地图交给引擎绘制（与 Xaero 移植版相同）。

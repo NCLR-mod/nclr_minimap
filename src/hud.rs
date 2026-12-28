@@ -177,7 +177,7 @@ pub(crate) fn draw(host: &dyn ClientHost, draw_ctx: &mut dyn DrawContext) {
 
     // 2) 路点：Xaero 小地图上是 9px 高彩色矩形 + 白字首字母（90% 不透明度）。
     if cfg.waypoints {
-        for point in waypoints::in_dim(camera.dimension.as_str()) {
+        for point in waypoints::visible(host) {
             let dx = (point.pos[0] + 0.5 - camera.position[0]) / bpp;
             let dz = (point.pos[2] + 0.5 - camera.position[2]) / bpp;
             let (tx, ty) = project_texel(dx, dz, camera.yaw, cfg.rotate);
