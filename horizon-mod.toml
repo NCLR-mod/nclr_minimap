@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.19.0"
-description = "0.19.0：跨存档地图事务检查点与分区重放，旧档兼容，路点原子保存，避免未落盘地图丢失与串档。"
+version = "0.20.0"
+description = "0.20.0：原版式多地图档案与手动确认、独立地形与路点，保留跨存档事务检查点和安全迁移。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

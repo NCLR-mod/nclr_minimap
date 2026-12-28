@@ -13,6 +13,7 @@ mod beams;
 mod cfg;
 mod hud;
 mod map;
+mod profiles;
 mod waypoints;
 
 use mod_api::{
@@ -82,6 +83,8 @@ impl Hooks for MinimapMod {
 
     fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
         map::checkpoint_lifecycle(host);
+        profiles::close(host);
+        profiles::invalidate();
     }
     fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
         map::checkpoint_lifecycle(host);

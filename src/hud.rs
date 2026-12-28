@@ -174,6 +174,7 @@ pub(crate) fn draw(host: &dyn ClientHost, draw_ctx: &mut dyn DrawContext) {
     };
     // 1) 坐标行（Xaero InfoDisplay 的 coords 条目：`x, y, z`，过宽拆 `x, z` / `y`）。
     draw_info(batch, cfg, screen, x, y, size, camera.position);
+    if crate::profiles::needs_choice(host){let label="地图待确认";batch.fill([x+3.,y+3.,batch.text_width(label)+6.,13.],0xE0111111);batch.text(label,[x+6.,y+5.],0xFFFFD24A,true);}
 
     // 2) 路点：Xaero 小地图上是 9px 高彩色矩形 + 白字首字母（90% 不透明度）。
     if cfg.waypoints {

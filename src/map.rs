@@ -618,6 +618,7 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         open(host);
     }
     if CLOSE.swap(false, Ordering::Relaxed) {
+        crate::profiles::close(host);
         let _=checkpoint_active(host);
         panel_reset(host);
         host.mod_screen_close(MAP_SCREEN);
@@ -1353,7 +1354,7 @@ fn draw_slime_chunks(
 
 // ── 持久化地图缓存（按存档/服务器分文件） ───────────────────────────
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash = 1469598103934665603u64;
     for byte in bytes {
         hash ^= *byte as u64;
@@ -1392,7 +1393,7 @@ fn safe_legacy_cache_name(world_key:&str)->Option<String>{
     (compact_key(world_key)==world_key).then(||format!("mapcache_{}.bin",world_key))
 }
 
-pub(crate) fn compute_world_key(host: &dyn ClientHost) -> String {
+pub(crate) fn base_world_key(host: &dyn ClientHost) -> String {
     if let Some(server) = host.client_session().client_server() {
         if let Some(folder) = server.save_folder.filter(|s|!s.trim().is_empty()) {
             let hash = fnv1a(folder.as_bytes());
@@ -1405,6 +1406,9 @@ pub(crate) fn compute_world_key(host: &dyn ClientHost) -> String {
         // Unidentified local/memory connections must not share a default archive.
     }
     String::new()
+}
+pub(crate) fn compute_world_key(host:&dyn ClientHost)->String{
+    crate::profiles::effective_key(host,&base_world_key(host))
 }
 
 struct CacheReader<'a> {
@@ -1618,6 +1622,7 @@ fn finish_recovery(host:&dyn ClientHost){
 }
 // Called by lifecycle hooks even if the full-screen map was never opened.
 pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){let _=checkpoint_active(host);}
+pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{checkpoint_active(host)}
 
 fn world_ready(host:&dyn ClientHost)->bool{
     let key=compute_world_key(host);let st=lock(&STATE);
@@ -1830,9 +1835,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     *lock(&LAST_SCREEN) = screen;
     if !world_ready(host){
         draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
-        let hint=if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
+        let hint=if crate::profiles::needs_choice(host){"请选择此服务器的地图档案，确认前不会记录地形"}else if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
         draw.text(hint,[(screen[0]-draw.text_width(hint))*0.5,screen[1]*0.5],GOLD,true);
-        let close=side_rects(screen)[0];draw.fill(close,0xFF303030);draw.text("关闭",[close[0]+4.,close[1]+6.],TEXT,true);return
+        let close=side_rects(screen)[0];let _=draw.widget_button(close,&Text::literal("关闭"),true,false);
+        let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,false);
+        crate::profiles::draw(host,draw,screen,mouse);return
     }
     // 0.6.4：自检用。整帧（采样 + 贴图 + 文字）花了多少毫秒，直接写在屏幕左下角。
     let t0 = host.millis();
@@ -2376,6 +2383,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let mode_label = COLOR_MODES[color_now as usize];
     let _ = draw.widget_button(color_mode_rect(), &Text::literal(mode_label), true, color_now != 0);
     let _ = draw.widget_button(slime_rect(), &Text::literal("史莱姆"), true, slime_now);
+    let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,crate::profiles::is_open());
     if slime_now {
         let rect = slime_rect();
         draw.fill([rect[0] + 2.0, rect[1] + rect[3] - 3.0, rect[2] - 4.0, 2.0], 0xFF_55_DD_55);
@@ -2428,6 +2436,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     draw_info(draw, screen);
     draw_notice(draw, screen, clock);
     draw_dialog(draw, host, screen, mouse);
+    crate::profiles::draw(host,draw,screen,mouse);
 
     // 14) 自检行（0.6.4）。闪退时没有任何日志，只能靠这一行看"死之前"的规模：
     //     格 = 三个维度所有缓存层加起来多少格，面 = 这一帧交给 gui_paint 多少个方块，
@@ -4054,8 +4063,10 @@ pub(crate) fn mouse_pressed(
     *lock(&LAST_SCREEN) = screen;
     let point = event.screen.mouse;
     let button = event.button;
+    if crate::profiles::mouse_pressed(host,screen,point,button,event.modifiers){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){
         if hit(side_rects(screen)[0],point){request_close();}
+        else if button==0&&hit(tool_rect(12),point){crate::profiles::open(host,screen);}
         event.cancelled=true;return Flow::Cancel;
     }
 
@@ -4152,6 +4163,7 @@ pub(crate) fn mouse_pressed(
     if button != 0 {
         return Flow::Continue;
     }
+    if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
 
     // 右上角一列：关闭、标点列表、回到玩家。
     let side = side_rects(screen);
@@ -4340,6 +4352,7 @@ pub(crate) fn mouse_released(
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::profiles::mouse_released(event.button){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
@@ -4371,6 +4384,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::profiles::mouse_dragged(host,event.screen.mouse,event.button){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
@@ -4416,6 +4430,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::profiles::scroll([event.screen.rect[2],event.screen.rect[3]],event.scroll[1] as f64){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     if lock(&STATE).dialog.is_some() {
         return Flow::Continue;
@@ -4451,6 +4466,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::profiles::key(host,event.key,event.modifiers){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){if event.key=="key.keyboard.escape"||event.key=="key.keyboard.m"{request_close();}event.cancelled=true;return Flow::Cancel;}
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
     {
@@ -4597,6 +4613,7 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::profiles::char_typed(host,event.c){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
     let outcome=if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
