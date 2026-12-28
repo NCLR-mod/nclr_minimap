@@ -128,7 +128,7 @@ fn save(host: &dyn ClientHost) {
         return;
     };
     let list = lock(&LIST);
-    let mut text = String::from("# 名字|x|y|z|颜色|维度\n");
+    let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)\n");
     for point in list.iter() {
         text.push_str(&format!(
             "{}|{:.2}|{:.2}|{:.2}|{:08X}|{}|{}\n",
@@ -187,6 +187,18 @@ pub(crate) fn add_named(
     color: u32,
     dim: &str,
 ) -> Option<String> {
+    add_named_icon(host, name, pos, color, dim, 0)
+}
+
+/// 0.15.0：新建标点时直接指定图标（对话框里的 8 个图标按钮）。
+pub(crate) fn add_named_icon(
+    host: &dyn ClientHost,
+    name: &str,
+    pos: [f64; 3],
+    color: u32,
+    dim: &str,
+    icon: u8,
+) -> Option<String> {
     let clean: String = name
         .chars()
         .filter(|c| !c.is_control())
@@ -209,7 +221,7 @@ pub(crate) fn add_named(
         pos,
         color,
         dim: dim.to_string(),
-        icon: 0,
+        icon: icon % ICON_NAMES.len() as u8,
     };
     lock(&LIST).push(point);
     save(host);
@@ -224,6 +236,7 @@ pub(crate) fn update(
     pos: [f64; 3],
     color: u32,
     dim: &str,
+    icon: u8,
 ) -> Option<String> {
     let clean: String = name
         .chars()
@@ -252,6 +265,7 @@ pub(crate) fn update(
     point.pos = pos;
     point.color = color;
     point.dim = dim.to_string();
+    point.icon = icon % ICON_NAMES.len() as u8;
     drop(list);
     save(host);
     Some(final_name)

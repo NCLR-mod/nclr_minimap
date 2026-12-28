@@ -389,6 +389,8 @@ struct Dialog {
     save: WidgetId,
     cancel: WidgetId,
     color: usize,
+    /// 0.15.0：标点图标（0 首字母 / 1 星 / 2 心 / 3 旗 / 4 家 / 5 骷髅 / 6 菱形 / 7 十字）。
+    icon: u8,
     pos: [f64; 3],
     dim: String,
     /// 0.12.0：编辑已有标点时存旧名字；新建时为 None。
@@ -420,6 +422,8 @@ struct Maps {
     layer_mode: u8,
     /// Y 层切片看的是哪一层。
     layer_y: i32,
+    /// 0.15.0：洞穴模式自动跟随玩家所在高度（按 8 格一档取整），像 Xaero 自动选洞穴层。
+    layer_auto: bool,
     /// 0.13.0：着色模式（0 标准 / 1 高度 / 2 群系 / 3 光照）。
     color_mode: u8,
     /// 0.13.0：史莱姆区块叠加层（主世界，拿到世界种子时可用）。
@@ -467,6 +471,7 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         list_open: false,
         layer_mode: 0,
         layer_y: 64,
+        layer_auto: true,
         lod_blocks: 256.0,
         lod_chunks: 1024,
         lod_age: 0,
@@ -776,7 +781,8 @@ fn layer_rects(screen: [f32; 2]) -> [[f32; 4]; 5] {
 
 fn dialog_rect(screen: [f32; 2]) -> [f32; 4] {
     let w = (screen[0] * 0.62).clamp(380.0, 640.0);
-    let h = 232.0_f32.min(screen[1] - 40.0);
+    // 0.15.0：加了一排标点图标选择按钮，对话框加高到 280。
+    let h = 280.0_f32.min(screen[1] - 40.0);
     [(screen[0] - w) * 0.5, (screen[1] - h) * 0.5, w, h]
 }
 
@@ -786,6 +792,18 @@ fn swatch_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
     let mut i = 0;
     while i < 8 {
         out[i] = [dialog[0] + 18.0 + i as f32 * 34.0, y, 28.0, 28.0];
+        i += 1;
+    }
+    out
+}
+
+/// 0.15.0：对话框里的 8 个图标按钮矩形（在颜色条下面一排）。
+fn icon_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
+    let mut out = [[0.0; 4]; 8];
+    let y = dialog[1] + 186.0;
+    let mut i = 0;
+    while i < 8 {
+        out[i] = [dialog[0] + 18.0 + i as f32 * 34.0, y, 28.0, 26.0];
         i += 1;
     }
     out
@@ -883,6 +901,11 @@ fn tab_arrow_rects(screen: [f32; 2], count: usize) -> (Option<[f32; 4]>, Option<
     let right_x: f32 = 34.0 + 4.0 * (56.0 + 4.0);
     let right = [right_x.min(screen[0] - 30.0), 6.0, 22.0, 22.0];
     (Some([8.0, 6.0, 22.0, 22.0]), Some(right))
+}
+
+/// 0.15.0：洞穴模式下「自动」按钮（自动跟随玩家所在高度选层）。
+fn auto_layer_rect() -> [f32; 4] {
+    [184.0, 34.0, 50.0, 22.0]
 }
 
 /// 左上第二排：着色模式、史莱姆区块叠加层。
@@ -1029,12 +1052,19 @@ fn pan_current(st: &mut Maps, dx: f32, dy: f32) {
     }
 }
 
+fn snap_auto_y(y: f64) -> i32 {
+    let base = y.floor() as i32;
+    ((base + 4).div_euclid(8) * 8).clamp(MIN_LAYER_Y, MAX_LAYER_Y)
+}
+
 fn toggle_layer(host: &dyn ClientHost) {
     let mut st = lock(&STATE);
     if st.layer_mode == 0 {
         st.layer_mode = 1;
+        // 0.15.0：进入洞穴模式默认自动跟随玩家所在高度（Xaero 自动选洞穴层的手感）。
+        st.layer_auto = true;
         if let Some(camera) = host.camera() {
-            st.layer_y = (camera.position[1].floor() as i32).clamp(MIN_LAYER_Y, MAX_LAYER_Y);
+            st.layer_y = snap_auto_y(camera.position[1]);
         } else {
             st.layer_y = st.layer_y.clamp(MIN_LAYER_Y, MAX_LAYER_Y);
         }
@@ -1043,7 +1073,11 @@ fn toggle_layer(host: &dyn ClientHost) {
     }
     let clock = st.frames;
     let text = if st.layer_mode == 1 {
-        format!("洞穴模式 · Y {}", st.layer_y)
+        if st.layer_auto {
+            format!("洞穴模式 · 自动 Y {}", st.layer_y)
+        } else {
+            format!("洞穴模式 · Y {}", st.layer_y)
+        }
     } else {
         "返回地表模式".to_string()
     };
@@ -1052,9 +1086,34 @@ fn toggle_layer(host: &dyn ClientHost) {
 
 fn step_layer(delta: i32) {
     let mut st = lock(&STATE);
+    // 手动调层就关掉自动跟随，免得下一帧又被玩家高度拽回去。
+    st.layer_auto = false;
     st.layer_y = (st.layer_y + delta).clamp(MIN_LAYER_Y, MAX_LAYER_Y);
     let clock = st.frames;
-    st.notice = Some((format!("Y 层：{}", st.layer_y), clock));
+    st.notice = Some((format!("Y 层：{}（手动）", st.layer_y), clock));
+}
+
+/// 0.15.0：切换洞穴模式「自动 Y」开关（按钮或 Y 键）。
+fn toggle_layer_auto(host: &dyn ClientHost) {
+    let mut st = lock(&STATE);
+    if st.layer_mode == 0 {
+        st.layer_mode = 1;
+        st.layer_auto = true;
+    } else {
+        st.layer_auto = !st.layer_auto;
+    }
+    if st.layer_auto {
+        if let Some(camera) = host.camera() {
+            st.layer_y = snap_auto_y(camera.position[1]);
+        }
+    }
+    let clock = st.frames;
+    let text = if st.layer_auto {
+        format!("洞穴层自动跟随：开（Y {}）", st.layer_y)
+    } else {
+        format!("洞穴层自动跟随：关（固定在 Y {}）", st.layer_y)
+    };
+    st.notice = Some((text, clock));
 }
 
 fn draw_chunk_grid(draw: &mut dyn DrawContext, area: [f32; 4], cx: f64, cz: f64, scale: f64) {
@@ -1852,6 +1911,10 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
     // 0.8.5：视角是跟着玩家（follow）还是被手指拖住看别处。
     let following = live && st.caches.get(&view_dim).is_some_and(|cache| cache.follow);
+    // 0.15.0：洞穴模式自动跟随玩家所在高度（8 格一档取整）。
+    if st.layer_mode != 0 && st.layer_auto && live {
+        st.layer_y = snap_auto_y(cam[1]);
+    }
 
     // 格子粗细：一帧别超过 4.5 万个格子，小屏也至少 2 像素。
     let cell = ((rw * rh / MAX_CELLS).sqrt())
@@ -2147,15 +2210,28 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         if column_h > 12.0 {
             let rgb = point.color & 0x00FF_FFFF;
             let top_y = sy - column_h;
+            // 0.15.0：光柱和底部光晕跟着图标一起收窄（原来 6/10px 太粗）。
             draw.fill_gradient(
-                [sx - 3.0, top_y, 6.0, column_h],
+                [sx - 2.0, top_y, 4.0, column_h],
                 rgb,
                 rgb | 0xB0_00_00_00,
             );
-            draw.fill([sx - 5.0, sy - 6.0, 10.0, 6.0], rgb | 0x60_00_00_00);
+            draw.fill([sx - 4.0, sy - 5.0, 8.0, 5.0], rgb | 0x60_00_00_00);
         }
+        // 0.15.0：图标缩小到 11px（选中 13px），未选中时在图标右边常显名字（Xaero 世界地图那样）。
         waypoint_badge(draw, sx, sy, point.color, point.icon, &point.name, picked);
-        marks.push((point.name.clone(), [sx - 8.0, sy - 8.0, 16.0, 16.0]));
+        marks.push((point.name.clone(), [sx - 6.0, sy - 6.0, 12.0, 12.0]));
+        if !picked {
+            let label: String = point.name.chars().take(12).collect();
+            let tw = draw.text_width(&label);
+            let lx = if sx + 8.0 + tw <= rx + rw - 4.0 {
+                sx + 8.0
+            } else {
+                (sx - 8.0 - tw).max(rx + 4.0)
+            };
+            draw.fill([lx - 2.0, sy - 6.0, tw + 4.0, 11.0], 0x66_00_00_00);
+            draw.text(&label, [lx.round(), (sy - 4.0).round()], TEXT, true);
+        }
         if picked {
             // 0.8.5：标点带上到玩家的水平距离，拖着地图看远处也知道「家还有多远」。
             let dx = point.pos[0] - cam[0];
@@ -2199,19 +2275,19 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             }
             match marker.kind {
                 1 => {
-                    // 其他玩家：金色菱形 + 白边。
-                    draw.fill([sx - 3.0, sy - 3.0, 6.0, 6.0], marker.color);
-                    draw.fill([sx - 1.0, sy - 3.0, 2.0, 6.0], 0xFF_FF_FF_FF);
-                    draw.fill([sx - 3.0, sy - 1.0, 6.0, 2.0], 0xFF_FF_FF_FF);
+                    // 其他玩家：金色菱形 + 白边（0.15.0 从 6px 缩到 5px）。
+                    draw.fill([sx - 2.5, sy - 2.5, 5.0, 5.0], marker.color);
+                    draw.fill([sx - 0.5, sy - 2.5, 1.0, 5.0], 0xFF_FF_FF_FF);
+                    draw.fill([sx - 2.5, sy - 0.5, 5.0, 1.0], 0xFF_FF_FF_FF);
                 }
                 4 => {
-                    // 死亡点：粉色十字。
-                    draw.fill([sx - 3.0, sy - 1.0, 6.0, 2.0], marker.color);
-                    draw.fill([sx - 1.0, sy - 3.0, 2.0, 6.0], marker.color);
+                    // 死亡点：粉色十字（0.15.0 从 6px 缩到 5px）。
+                    draw.fill([sx - 2.5, sy - 0.5, 5.0, 1.0], marker.color);
+                    draw.fill([sx - 0.5, sy - 2.5, 1.0, 5.0], marker.color);
                 }
-                3 => draw.fill([sx - 1.5, sy - 1.5, 3.0, 3.0], marker.color),
-                2 => draw.fill([sx - 1.5, sy - 1.5, 3.0, 3.0], marker.color),
-                _ => draw.fill([sx - 2.0, sy - 2.0, 4.0, 4.0], marker.color),
+                3 => draw.fill([sx - 1.0, sy - 1.0, 2.0, 2.0], marker.color),
+                2 => draw.fill([sx - 1.0, sy - 1.0, 2.0, 2.0], marker.color),
+                _ => draw.fill([sx - 1.0, sy - 1.0, 2.0, 2.0], marker.color),
             }
         }
         if let Some(bubble_hit) = hovered {
@@ -2257,10 +2333,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     st.frames = st.frames.wrapping_add(1);
     let clock = st.frames;
-    let (tab_now, layer_mode, layer_y, grid_now, color_now, slime_now) = (
+    let (tab_now, layer_mode, layer_y, layer_auto_now, grid_now, color_now, slime_now) = (
         st.tab,
         st.layer_mode,
         st.layer_y,
+        st.layer_auto,
         st.grid,
         st.color_mode,
         st.slime,
@@ -2307,7 +2384,19 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     if layer_mode != 0 {
         let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), true, false);
         let _ = draw.widget_button(layer_plus_rect(), &Text::literal("+"), true, false);
-        draw.text(&format!("Y {}", layer_y), [104.0, 38.0], TEXT, true);
+        if layer_auto_now {
+            draw.text(&format!("自动Y {}", layer_y), [104.0, 38.0], TEXT, true);
+        } else {
+            draw.text(&format!("Y {}", layer_y), [104.0, 38.0], TEXT, true);
+        }
+        let auto_rect = auto_layer_rect();
+        let _ = draw.widget_button(auto_rect, &Text::literal("自动"), true, layer_auto_now);
+        if layer_auto_now {
+            draw.fill(
+                [auto_rect[0] + 2.0, auto_rect[1] + auto_rect[3] - 3.0, auto_rect[2] - 4.0, 2.0],
+                0xFF_55_DD_55,
+            );
+        }
     }
     let mode_label = format!("模式:{}", COLOR_MODES[color_now as usize]);
     let _ = draw.widget_button(color_mode_rect(), &Text::literal(&mode_label), true, color_now != 0);
@@ -2982,7 +3071,8 @@ fn draw_panel(
         if selected == Some(point.name.as_str()) {
             draw.fill([px + 3.0, y - 2.0, width - 6.0, ROW_H - 2.0], 0x80_2C_5B_39);
         }
-        draw.fill([px + 8.0, y + 5.0, 8.0, 8.0], point.color);
+        // 0.15.0：列表里也画真正的标点徽标（配色块 + 图标/首字母），和地图上一致。
+        waypoint_badge_sized(draw, px + 13.0, y + 9.0, point.color, point.icon, &point.name, 11.0);
         let name: String = point.name.chars().take(14).collect();
         draw.text(&name, [px + 22.0, y + 1.0], TEXT, true);
         draw.text(
@@ -3044,9 +3134,9 @@ fn wb_px(
     );
 }
 
-/// 0.14.0：Xaero 路点图标——用 2px 点阵在色块里画星/心/旗/家/骷髅/菱形/十字。
+/// 0.15.0：Xaero 路点图标——缩小成 1px 点阵（7×7 像素），嵌进 11px 色块里。
 fn waypoint_glyph(draw: &mut dyn DrawContext, x: f32, y: f32, icon: u8) {
-    let px = 2.0_f32;
+    let px = 1.0_f32;
     let white = 0xFF_FF_FF_FF;
     match icon {
         1 => {
@@ -3118,10 +3208,25 @@ fn waypoint_badge(
     name: &str,
     picked: bool,
 ) {
-    // 0.11.0：按 Xaero 路点样式——纯色块 + 白色首字母（带阴影）；0.14.0 起可选 Xaero 风格图标。
-    let size = if picked { 18.0 } else { 15.0 };
+    // 0.15.0：按用户要求把图标收小——未选中 11px、选中 13px（原来 15/18px 太大）。
+    let size = if picked { 13.0 } else { 11.0 };
+    waypoint_badge_sized(draw, x, y, color, icon, name, size);
+}
+
+/// 指定边长的标点徽标（地图缩略用 11px，列表/对话框预览也用这一份）。
+fn waypoint_badge_sized(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    color: u32,
+    icon: u8,
+    name: &str,
+    size: f32,
+) {
     let half = size * 0.5;
-    draw.fill([x - half, y - half, size, size], color);
+    let x0 = (x - half).round();
+    let y0 = (y - half).round();
+    draw.fill([x0, y0, size, size], color);
     if icon == 0 {
         let letter = name
             .chars()
@@ -3346,9 +3451,35 @@ fn draw_dialog(
         }
         draw.fill(*swatch, color);
     }
+    // 0.15.0：八种标点图标按钮——选中加白边，直接点就能选，不必再一个个轮换。
+    draw.text("图标", [x + 18.0, y + 170.0], 0xFF_C8_CF_D6, false);
+    let icons = icon_rects(rect);
+    let picked_color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
+    for (index, cell) in icons.iter().enumerate() {
+        if index == dialog.icon as usize {
+            draw.fill(
+                [cell[0] - 2.0, cell[1] - 2.0, cell[2] + 4.0, cell[3] + 4.0],
+                0xFF_F2_F2_F2,
+            );
+            draw.fill(*cell, 0xFF_20_26_30);
+        } else {
+            draw.fill(*cell, 0xFF_16_1C_24);
+        }
+        let cx = cell[0] + cell[2] * 0.5;
+        let cy = cell[1] + cell[3] * 0.5 + 2.0;
+        waypoint_badge_sized(
+            draw,
+            cx,
+            cy,
+            picked_color,
+            index as u8,
+            "A",
+            15.0,
+        );
+    }
     draw.text(
         "回车保存，Esc 取消",
-        [x + 18.0, y + 172.0],
+        [x + 18.0, y + 224.0],
         0xFF_9A_A4_AE,
         false,
     );
@@ -3361,8 +3492,9 @@ fn dialog_widget_rects(screen: [f32; 2]) -> ([f32; 4], [f32; 4], [f32; 4], [f32;
     let [x, y, w, _] = rect;
     let field = [x + 18.0, y + 30.0, w - 36.0, 20.0];
     let y_field = [x + 18.0, y + 80.0, 100.0, 20.0];
-    let cancel = [x + w - 18.0 - 96.0, y + 196.0, 96.0, 20.0];
-    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 196.0, 96.0, 20.0];
+    // 0.15.0：按钮下移到 y+246，给图标选择排留位置。
+    let cancel = [x + w - 18.0 - 96.0, y + 246.0, 96.0, 20.0];
+    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 246.0, 96.0, 20.0];
     (field, y_field, save, cancel)
 }
 
@@ -3370,20 +3502,25 @@ fn open_dialog(host: &dyn ClientHost, pos: [f64; 3], dim: String) {
     open_dialog_inner(host, pos, dim, None);
 }
 
-/// 0.12.0：编辑已有标点（旧名字、Y、颜色预填）。
+/// 0.12.0：编辑已有标点（旧名字、Y、颜色预填）；0.15.0 连图标一起预填。
 fn open_edit_dialog(host: &dyn ClientHost, name: &str) {
     let Some(point) = waypoints::find(name) else {
         return;
     };
     let pos = [point.pos[0], point.pos[1], point.pos[2]];
-    open_dialog_inner(host, pos, point.dim.clone(), Some((point.name.clone(), point.color)));
+    open_dialog_inner(
+        host,
+        pos,
+        point.dim.clone(),
+        Some((point.name.clone(), point.color, point.icon)),
+    );
 }
 
 fn open_dialog_inner(
     host: &dyn ClientHost,
     pos: [f64; 3],
     dim: String,
-    editing: Option<(String, u32)>,
+    editing: Option<(String, u32, u8)>,
 ) {
     let screen = *lock(&LAST_SCREEN);
     if screen[0] <= 0.0 {
@@ -3396,7 +3533,7 @@ fn open_dialog_inner(
     let save = widgets.add_button(Button::new(save_rect, Text::literal("保存")));
     let cancel = widgets.add_button(Button::new(cancel_rect, Text::literal("取消")));
     if let Some(field_ref) = widgets.text_field_mut(field) {
-        if let Some((old_name, _)) = &editing {
+        if let Some((old_name, _, _)) = &editing {
             field_ref.set_value(old_name);
         } else {
             field_ref.set_value(&format!("标点 {}", waypoints::count() + 1));
@@ -3406,7 +3543,7 @@ fn open_dialog_inner(
         field_ref.set_value(&format!("{}", pos[1].floor() as i32));
     }
     widgets.set_focus(host, Some(field));
-    let color = if let Some((_, old_color)) = &editing {
+    let color = if let Some((_, old_color, _)) = &editing {
         waypoints::COLORS
             .iter()
             .position(|c| *c == *old_color)
@@ -3414,6 +3551,7 @@ fn open_dialog_inner(
     } else {
         waypoints::next_color()
     };
+    let icon = editing.as_ref().map(|(_, _, icon)| *icon).unwrap_or(0);
     lock(&STATE).dialog = Some(Dialog {
         widgets,
         field,
@@ -3421,9 +3559,10 @@ fn open_dialog_inner(
         save,
         cancel,
         color,
+        icon,
         pos,
         dim,
-        editing: editing.map(|(old_name, _)| old_name),
+        editing: editing.map(|(old_name, _, _)| old_name),
     });
 }
 
@@ -3457,9 +3596,9 @@ fn commit_dialog(host: &dyn ClientHost) {
     let color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
     let pos = [dialog.pos[0], y as f64, dialog.pos[2]];
     let saved = if let Some(old) = dialog.editing.as_deref() {
-        waypoints::update(host, old, &name, pos, color, &dialog.dim)
+        waypoints::update(host, old, &name, pos, color, &dialog.dim, dialog.icon)
     } else {
-        waypoints::add_named(host, &name, pos, color, &dialog.dim)
+        waypoints::add_named_icon(host, &name, pos, color, &dialog.dim, dialog.icon)
     };
     if let Some(saved) = saved {
         let mut st = lock(&STATE);
@@ -3610,6 +3749,35 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
     });
 }
 
+/// 0.15.0：检查目标列已加载区块里某个 Y 能不能站人：
+/// 脚和头两格是空气、脚下是实心方块，且不是岩浆/火。区块没加载返回 None。
+fn can_stand_at(host: &dyn ClientHost, x: i32, z: i32, y: i32) -> Option<bool> {
+    let player = host.local_player()?;
+    let world = player.level(host)?;
+    if !world.is_loaded(host, [x, 64, z]) {
+        return None;
+    }
+    let states = host.block_states();
+    let air = |yy: i32| -> bool {
+        world
+            .block_state(host, [x, yy, z])
+            .is_some_and(|state| map_rgb(&states, state) == 0)
+    };
+    if !air(y) || !air(y + 1) {
+        return Some(false);
+    }
+    let below = world.block_state(host, [x, y - 1, z])?;
+    if map_rgb(&states, below) == 0 {
+        return Some(false);
+    }
+    if let Some(name) = host.block_state_string(below)
+        && (name.contains("lava") || name.contains("fire") || name.contains("magma"))
+    {
+        return Some(false);
+    }
+    Some(true)
+}
+
 /// 0.11.3：点已有标点弹的菜单（直接传送 / 跨维度 / 删除）。
 fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
     let Some(point) = waypoints::find(name) else {
@@ -3617,7 +3785,7 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
     };
     let current = lock(&STATE).current.clone();
     let dim = if point.dim.is_empty() {
-        current
+        current.clone()
     } else {
         point.dim.clone()
     };
@@ -3626,16 +3794,34 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
         point.pos[1].floor() as i32,
         point.pos[2].floor() as i32,
     ];
+    // 0.15.0：传送落脚点重新核对（修「创建的标点传不过去 / 传到半空摔死」）：
+    // 同维度、目标区块已加载时先看标点自己存的 Y 能不能站人；不能站就退回安全高度；
+    // 区块没加载或跨维度则先传临时高度，落地后由 poll_landing 补一次真实落脚点。
+    let (tp_y, y_known) = if dim == current {
+        let saved_ok = if can_stand_at(host, world[0], world[2], world[1]) == Some(true) {
+            Some(world[1])
+        } else if can_stand_at(host, world[0], world[2], world[1] + 1) == Some(true) {
+            Some(world[1] + 1)
+        } else {
+            None
+        };
+        match saved_ok.or_else(|| standing_y(host, &dim, world[0], world[2], world[1])) {
+            Some(y) => (y, true),
+            None => (world[1], false),
+        }
+    } else {
+        (world[1], false)
+    };
     let biome = biome_at(host, world);
     *lock(&MENU_HITS) = Vec::new();
     lock(&STATE).menu = Some(Menu {
         world,
-        tp_y: world[1],
+        tp_y,
         point: anchor,
         dim,
         biome,
         waypoint: Some(point.name.clone()),
-        y_known: true,
+        y_known,
     });
 }
 
@@ -3683,9 +3869,9 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
             // 传送到对应维度（主世界 ↔ 下界 1:8 换算后的位置）。
             if let Some((dx, dz)) = destination(menu.world, &menu.dim) {
                 let target = other_dimension(&menu.dim);
-                // 标点自己存着目标维度的 Y 才能直接用；地图上点的 Y 是这一维的，到对面得重新找落脚点。
-                let known = menu.y_known && menu.waypoint.is_some();
-                teleport([dx, menu.tp_y, dz], target, &current, known);
+                // 0.15.0：跨维度坐标换算是另一维的位置，Y 一定要到对面重新找落脚点，
+                // 不能拿这一维的 Y 或标点原维度的 Y 直接用（否则会半空摔死/卡进方块）。
+                teleport([dx, menu.tp_y, dz], target, &current, false);
             } else {
                 say("末地没有对应的维度");
             }
@@ -3866,6 +4052,15 @@ pub(crate) fn mouse_pressed(
     {
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
+            // 0.15.0：图标按钮先判定（在颜色条下面一排）。
+            let icons = icon_rects(dialog_rect(screen));
+            for (index, cell) in icons.iter().enumerate() {
+                if hit(*cell, point) {
+                    dialog.icon = index as u8;
+                    event.cancelled = true;
+                    return Flow::Cancel;
+                }
+            }
             let swatches = swatch_rects(dialog_rect(screen));
             for (index, swatch) in swatches.iter().enumerate() {
                 if hit(*swatch, point) {
@@ -4027,6 +4222,12 @@ pub(crate) fn mouse_pressed(
     }
     if hit(layer_plus_rect(), point) && lock(&STATE).layer_mode != 0 {
         step_layer(8);
+        event.cancelled = true;
+        return Flow::Cancel;
+    }
+    // 0.15.0：洞穴模式「自动」开关（自动跟随玩家高度选层）。
+    if hit(auto_layer_rect(), point) && lock(&STATE).layer_mode != 0 {
+        toggle_layer_auto(host);
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -4303,6 +4504,12 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
             "key.keyboard.c" => {
                 drop(st);
                 toggle_layer(host);
+                event.cancelled = true;
+                return Flow::Cancel;
+            }
+            "key.keyboard.y" => {
+                drop(st);
+                toggle_layer_auto(host);
                 event.cancelled = true;
                 return Flow::Cancel;
             }
