@@ -88,6 +88,8 @@ const TERRAIN_REFRESH: u64 = 6;
 /// 一层最多存多少格（超了整层作废重来，免得 wasm 内存越用越大）。
 /// 0.7.1：8 万 → 26 万，跟上 15 万格一屏 + 走动留下的余量。
 const MAX_CELLS_PER_LEVEL: usize = 180_000;
+/// Shared memory budget across all dimensions; evict only durable regions.
+const MAX_RAM_CELLS:usize=360_000;
 /// 一个维度最多留几层（不同缩放 / 不同 Y 层）。超了按"最久没用"淘汰。
 /// 0.6.4：4 → 2（现在不能缩放、也没有 Y 层切片，两层够用了）。
 const MAX_LEVELS: usize = 4;
@@ -1736,6 +1738,7 @@ pub(crate) fn persist_tick(host: &mut dyn ClientHost) {
     }
     let world_key=lock(&STATE).world_key.clone();
     if !world_key.is_empty(){flush_tiles(host,&world_key,1);}
+    if ticks%4==0{trim_global(&mut lock(&STATE));}
     if ticks % 600 == 0 {
         let (dirty, key) = {
             let st = lock(&STATE);
@@ -1982,9 +1985,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let q = quantum(step);
     let layer_key=layer_key(q,st.layer_mode,st.layer_y);
 
+    trim_global(&mut st);
+    let ram_available=cell_count(&st)<=MAX_RAM_CELLS;
     // Lazily restore at most one region per render frame. Dragging should
     // reuse the previous batch instead of starting disk IO while moving.
-    if !st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
+    if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
         let world_key=st.world_key.clone();let frame=st.frames;
         let alternate=if q<=2{1}else if q<=8{4}else{16};
         let read_key=if frame%3==0&&alternate!=q{(alternate,layer_key.1,layer_key.2)}else{layer_key};
@@ -1994,7 +1999,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let frame = st.frames;
     // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
     let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
-    let (remaining, total) = if live && cfg.map {
+    let (remaining, total) = if live && cfg.map&&ram_available {
         let player = host.local_player();
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
@@ -4820,6 +4825,7 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let Some(dim)=world.dimension().id(host)else{return};let Some(pos)=p.entity().position(host)else{return};
  if pos.iter().any(|x|!x.is_finite()){return}
  let mut st=lock(&STATE);if st.world_key.is_empty(){return}
+ trim_global(&mut st);if cell_count(&st)>MAX_RAM_CELLS{return}
  let world_key=st.world_key.clone();st.current=dim.clone();
  if !st.dims.contains(&dim){st.dims.push(dim.clone());}
  let cache=st.caches.entry(dim.clone()).or_insert_with(DimCache::new);
@@ -4882,4 +4888,21 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  assert!(safe_legacy_cache_name(a).is_none()&&safe_legacy_cache_name(b).is_none());
  assert_eq!(safe_legacy_cache_name("mp_0123456789abcdef").as_deref(),Some("mapcache_mp_0123456789abcdef.bin"));
  assert_ne!(tile_name(a,"minecraft:overworld",(1,0,0),(0,0)),tile_name(b,"minecraft:overworld",(1,0,0),(0,0)));
+}
+
+fn cell_count(st:&Maps)->usize{st.caches.values().flat_map(|c|c.levels.values()).map(|l|l.cells.len()).sum()}
+fn trim_global(st:&mut Maps){
+ let mut total=cell_count(st);if total<=MAX_RAM_CELLS{return}
+ let view_dim=view_dim_of(st);
+ let mut candidates=Vec::new();
+ for(dim,cache)in &st.caches{for(&key,level)in &cache.levels{
+  if !level.dirty_tiles.is_empty(){continue}
+  let visible=dim==&view_dim&&key==layer_key(cache.q,st.layer_mode,st.layer_y);
+  if !visible{candidates.push((dim==&view_dim||dim==&st.current,level.used,dim.clone(),key,level.cells.len()));}
+ }}
+ candidates.sort_unstable_by_key(|v|(v.0,v.1));
+ for(_,_,dim,key,count)in candidates{
+  if total<=MAX_RAM_CELLS*3/4{break}
+  if let Some(cache)=st.caches.get_mut(&dim){cache.levels.remove(&key);total=total.saturating_sub(count);}
+ }
 }
