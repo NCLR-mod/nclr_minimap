@@ -1382,7 +1382,14 @@ fn compact_key(raw: &str) -> String {
 }
 
 fn cache_file_name(world_key: &str) -> String {
-    format!("mapcache_{}.bin", compact_key(world_key))
+    // Hash the complete stable world key, including its distinguishing suffix;
+    // applying compact_key again used to truncate it after 36 characters.
+    format!("mapcache_{:016x}.bin",fnv1a(world_key.as_bytes()))
+}
+fn safe_legacy_cache_name(world_key:&str)->Option<String>{
+    // A truncated legacy path is ambiguous between saves sharing a prefix.
+    // Leave that file intact instead of loading or overwriting unknown terrain.
+    (compact_key(world_key)==world_key).then(||format!("mapcache_{}.bin",world_key))
 }
 
 pub(crate) fn compute_world_key(host: &dyn ClientHost) -> String {
@@ -1472,8 +1479,13 @@ fn load_cache(host: &dyn ClientHost, world_key: &str) {
     let Ok(path) = ConfigPath::new(&cache_file_name(world_key)) else {
         return;
     };
-    let Ok(bytes) = host.data_files().read(&path) else {
-        return;
+    let bytes=match host.data_files().read(&path){
+        Ok(bytes)=>bytes,
+        Err(_)=>{
+            let Some(name)=safe_legacy_cache_name(world_key)else{return};
+            let Ok(legacy)=ConfigPath::new(&name)else{return};
+            let Ok(bytes)=host.data_files().read(&legacy)else{return};bytes
+        }
     };
     let mut reader = CacheReader::new(&bytes);
     if reader.take(CACHE_MAGIC.len()) != Some(&CACHE_MAGIC[..]) {
@@ -4861,4 +4873,13 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4};
  for q in ["","home","HOME","主基地","主世界","overworld","-35","64 120"]{assert!(waypoint_matches(&p,q),"{q}");}
  assert!(!waypoint_matches(&p,"不存在的标点"));
+}
+
+#[test]fn similar_long_save_names_do_not_share_terrain_cache(){
+ let a="sp_example_test_world_shared_prefix_001_aabbccdd";
+ let b="sp_example_test_world_shared_prefix_002_11223344";
+ assert_ne!(cache_file_name(a),cache_file_name(b));
+ assert!(safe_legacy_cache_name(a).is_none()&&safe_legacy_cache_name(b).is_none());
+ assert_eq!(safe_legacy_cache_name("mp_0123456789abcdef").as_deref(),Some("mapcache_mp_0123456789abcdef.bin"));
+ assert_ne!(tile_name(a,"minecraft:overworld",(1,0,0),(0,0)),tile_name(b,"minecraft:overworld",(1,0,0),(0,0)));
 }
