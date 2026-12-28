@@ -391,6 +391,8 @@ struct Dialog {
     color: usize,
     /// 0.15.0：标点图标（0 首字母 / 1 星 / 2 心 / 3 旗 / 4 家 / 5 骷髅 / 6 菱形 / 7 十字）。
     icon: u8,
+    /// 0.16.0：8 个图标选择按钮的 WidgetId（原版 widget_button，不再自绘）。
+    icon_buttons: Vec<WidgetId>,
     pos: [f64; 3],
     dim: String,
     /// 0.12.0：编辑已有标点时存旧名字；新建时为 None。
@@ -745,44 +747,62 @@ fn bar_rect(screen: [f32; 2]) -> [f32; 4] {
     [0.0, screen[1] - h, screen[0].max(1.0), h]
 }
 
-/// 右上角一竖列三个按钮：关闭、标点列表、回到玩家。
-/// 0.8.1 把放大 / 缩小挪到右下角（见 `zoom_rects`），这里只留这三个。
-fn side_rects(screen: [f32; 2]) -> [[f32; 4]; 3] {
-    // 0.11.7：按钮缩小到 34×22（原来 46×30 在手机上太占地图画面），仍用原版 widget_button。
+/// 0.16.0：所有功能按钮统一 34×22（和原来右边那列按钮一样大），分两排贴着屏幕最左边放；
+/// 右上角不再放任何按钮，避免挡住地图和右上角的小地图触摸区。
+/// 下标：0 x / 1 W / 2 P / 3 - / 4 + / 5 网格 / 6 洞穴 / 7 层- / 8 层+ / 9 自动 / 10 模式 / 11 史莱姆
+fn tool_rect(index: usize) -> [f32; 4] {
     const W: f32 = 34.0;
     const H: f32 = 22.0;
     const GAP: f32 = 4.0;
-    let x = (screen[0] - W - 8.0).max(0.0);
-    let y = map_rect(screen)[1] + 8.0;
-    let mut out = [[0.0; 4]; 3];
-    let mut i = 0;
-    while i < 3 {
-        out[i] = [x, y + i as f32 * (H + GAP), W, H];
-        i += 1;
-    }
-    out
+    let col = (index % 6) as f32;
+    let row = (index / 6) as f32;
+    [8.0 + col * (W + GAP), 34.0 + row * (H + GAP), W, H]
 }
 
-/// 左侧那列 Y 层按钮（0.6.0）：0.6.2 起整列去掉，界面和点击都不再用它。
-#[allow(dead_code)]
-fn layer_rects(screen: [f32; 2]) -> [[f32; 4]; 5] {
-    const BTN_H: f32 = 22.0;
-    const GAP: f32 = 4.0;
-    const BTN_W: f32 = 44.0;
-    let top = map_rect(screen)[1] + 30.0;
-    let mut out = [[0.0; 4]; 5];
-    let mut i = 0;
-    while i < 5 {
-        out[i] = [6.0, top + i as f32 * (BTN_H + GAP), BTN_W, BTN_H];
-        i += 1;
-    }
-    out
+/// 原来右上角那列三个按钮（关闭 / 标点列表 / 回到玩家），现在在左上第一排。
+fn side_rects(_screen: [f32; 2]) -> [[f32; 4]; 3] {
+    [tool_rect(0), tool_rect(1), tool_rect(2)]
+}
+
+/// 左侧第一排：缩小、放大。
+fn zoom_rects(_screen: [f32; 2]) -> [[f32; 4]; 2] {
+    [tool_rect(3), tool_rect(4)]
+}
+
+fn grid_rect(_screen: [f32; 2]) -> [f32; 4] {
+    tool_rect(5)
+}
+
+/// 0.15.0：洞穴模式「自动」按钮（0.16.0 起和别的按钮同尺寸，在左侧第二排）。
+fn auto_layer_rect() -> [f32; 4] {
+    tool_rect(9)
+}
+
+/// 左侧第二排：着色模式、史莱姆区块叠加层。
+fn color_mode_rect() -> [f32; 4] {
+    tool_rect(10)
+}
+
+fn slime_rect() -> [f32; 4] {
+    tool_rect(11)
+}
+
+fn layer_toggle_rect() -> [f32; 4] {
+    tool_rect(6)
+}
+
+fn layer_minus_rect() -> [f32; 4] {
+    tool_rect(7)
+}
+
+fn layer_plus_rect() -> [f32; 4] {
+    tool_rect(8)
 }
 
 fn dialog_rect(screen: [f32; 2]) -> [f32; 4] {
     let w = (screen[0] * 0.62).clamp(380.0, 640.0);
-    // 0.15.0：加了一排标点图标选择按钮，对话框加高到 280。
-    let h = 280.0_f32.min(screen[1] - 40.0);
+    // 0.16.0：标点图标改成原版按钮两排，对话框加高到 296。
+    let h = 296.0_f32.min(screen[1] - 40.0);
     [(screen[0] - w) * 0.5, (screen[1] - h) * 0.5, w, h]
 }
 
@@ -797,13 +817,21 @@ fn swatch_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
     out
 }
 
-/// 0.15.0：对话框里的 8 个图标按钮矩形（在颜色条下面一排）。
-fn icon_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
+/// 0.16.0：对话框里的 8 个图标选择按钮（原版 widget_button，两排各 4 个）。
+fn icon_button_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
     let mut out = [[0.0; 4]; 8];
-    let y = dialog[1] + 186.0;
+    let gap = 4.0_f32;
+    let bw = (dialog[2] - 36.0 - gap * 3.0) / 4.0;
     let mut i = 0;
     while i < 8 {
-        out[i] = [dialog[0] + 18.0 + i as f32 * 34.0, y, 28.0, 26.0];
+        let col = (i % 4) as f32;
+        let row = (i / 4) as f32;
+        out[i] = [
+            dialog[0] + 18.0 + col * (bw + gap),
+            dialog[1] + 184.0 + row * 24.0,
+            bw,
+            20.0,
+        ];
         i += 1;
     }
     out
@@ -901,45 +929,6 @@ fn tab_arrow_rects(screen: [f32; 2], count: usize) -> (Option<[f32; 4]>, Option<
     let right_x: f32 = 34.0 + 4.0 * (56.0 + 4.0);
     let right = [right_x.min(screen[0] - 30.0), 6.0, 22.0, 22.0];
     (Some([8.0, 6.0, 22.0, 22.0]), Some(right))
-}
-
-/// 0.15.0：洞穴模式下「自动」按钮（自动跟随玩家所在高度选层）。
-fn auto_layer_rect() -> [f32; 4] {
-    [184.0, 34.0, 50.0, 22.0]
-}
-
-/// 左上第二排：着色模式、史莱姆区块叠加层。
-fn color_mode_rect() -> [f32; 4] {
-    [8.0, 60.0, 92.0, 22.0]
-}
-
-fn slime_rect() -> [f32; 4] {
-    [104.0, 60.0, 62.0, 22.0]
-}
-
-/// 右上角按钮列下面的一列小控件：缩小、放大、区块网格。
-fn zoom_rects(screen: [f32; 2]) -> [[f32; 4]; 2] {
-    let side = side_rects(screen);
-    let x = side[0][0];
-    let y = side[2][1] + side[2][3] + 8.0;
-    [[x, y, 34.0, 22.0], [x, y + 26.0, 34.0, 22.0]]
-}
-
-fn grid_rect(screen: [f32; 2]) -> [f32; 4] {
-    let zoom = zoom_rects(screen);
-    [zoom[1][0], zoom[1][1] + 26.0, 34.0, 22.0]
-}
-
-fn layer_toggle_rect() -> [f32; 4] {
-    [8.0, 34.0, 62.0, 22.0]
-}
-
-fn layer_minus_rect() -> [f32; 4] {
-    [76.0, 34.0, 24.0, 22.0]
-}
-
-fn layer_plus_rect() -> [f32; 4] {
-    [154.0, 34.0, 24.0, 22.0]
 }
 
 /// 以 `anchor`（屏幕坐标）为锚点缩放：锚点下的世界坐标保持不动。
@@ -1926,7 +1915,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let cache = st.caches.get(&view_dim).unwrap();
         (cache.scale, cache.center_x, cache.center_z)
     };
-    let step = (scale * cell as f64).max(1.0);
+    // 0.16.0：步长固定等于 scale×格子边长。原来 max(1.0) 会把放大到 1 格/像素以内的
+    // 视野钉死在 1 格，地形不再跟着缩放走，和边框/玩家/标点的位置就对不上了。
+    let step = scale * cell as f64;
     let cols = (rw / cell).ceil() as i32;
     let rows = (rh / cell).ceil() as i32;
     // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
@@ -2068,13 +2059,18 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             let stride: i32 = if dragging { 2 } else { 1 };
             if let Some(level) = level {
                 for row in (0..rows).step_by(stride as usize) {
-                    let wz = cz + (row as f64 - rows as f64 * 0.5) * step;
+                    // 0.16.0：每个格子的世界坐标按「格子中心 → 屏幕像素 → 世界坐标」反算，
+                    // 和玩家/标点/鼠标用的映射 mx/my/scale 完全同一套，不再用 cols×cell 居中，
+                    // 所以放大到任何比例、最后一列/行不足一格时也严格对齐地图边框。
+                    let cy_px = ry as f64 + (row as f64 + stride as f64 * 0.5) * cell as f64;
+                    let wz = cz + (cy_px - my as f64) * scale;
                     let gz = grid(wz, q);
-                    let y0 = (ry + row as f32 * cell) as i32;
-                    let y1 = (ry + (row + stride).min(rows) as f32 * cell) as i32;
+                    let y0 = (ry + row as f32 * cell).round() as i32;
+                    let y1 = (ry + (row + stride).min(rows) as f32 * cell).min(ry + rh).round() as i32;
                     let mut run: Option<(i32, u32)> = None;
                     for col in (0..cols).step_by(stride as usize) {
-                        let wx = cx + (col as f64 - cols as f64 * 0.5) * step;
+                        let cx_px = rx as f64 + (col as f64 + stride as f64 * 0.5) * cell as f64;
+                        let wx = cx + (cx_px - mx as f64) * scale;
                         let gx = grid(wx, q);
                         // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
                         let color = level
@@ -2089,9 +2085,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                             _ => {
                                 if let Some((start, open)) = run {
                                     batch.push(GuiDraw::Fill {
-                                        x0: (rx + start as f32 * cell) as i32,
+                                        x0: (rx + start as f32 * cell).round() as i32,
                                         y0,
-                                        x1: (rx + col as f32 * cell) as i32,
+                                        x1: (rx + col as f32 * cell)
+                                            .min(rx + rw)
+                                            .round() as i32,
                                         y1,
                                         color: open,
                                     });
@@ -2102,9 +2100,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                     }
                     if let Some((start, open)) = run {
                         batch.push(GuiDraw::Fill {
-                            x0: (rx + start as f32 * cell) as i32,
+                            x0: (rx + start as f32 * cell).round() as i32,
                             y0,
-                            x1: (rx + cols as f32 * cell) as i32,
+                            x1: (rx + cols as f32 * cell).min(rx + rw).round() as i32,
                             y1,
                             color: open,
                         });
@@ -2204,20 +2202,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             continue;
         }
         let picked = selected.as_deref() == Some(point.name.as_str());
-        // 0.8.0：标点上方竖一道渐隐的高亮光柱（原 mod 那种从地面往上打的光），
-        // 远处也能一眼看到；选中的那根更亮更高。
-        let column_h = if picked { 120.0_f32 } else { 84.0_f32 }.min(sy - ry - 4.0);
-        if column_h > 12.0 {
-            let rgb = point.color & 0x00FF_FFFF;
-            let top_y = sy - column_h;
-            // 0.15.0：光柱和底部光晕跟着图标一起收窄（原来 6/10px 太粗）。
-            draw.fill_gradient(
-                [sx - 2.0, top_y, 4.0, column_h],
-                rgb,
-                rgb | 0xB0_00_00_00,
-            );
-            draw.fill([sx - 4.0, sy - 5.0, 8.0, 5.0], rgb | 0x60_00_00_00);
-        }
+        // 0.16.0：世界地图上的标点光柱（渐隐竖条 + 底部光晕）按用户要求整段去掉，
+        // 只保留 11px 的小图标和名字，不挡地图。
         // 0.15.0：图标缩小到 11px（选中 13px），未选中时在图标右边常显名字（Xaero 世界地图那样）。
         waypoint_badge(draw, sx, sy, point.color, point.icon, &point.name, picked);
         marks.push((point.name.clone(), [sx - 6.0, sy - 6.0, 12.0, 12.0]));
@@ -2345,8 +2331,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let (tab_dims_now, tab_page_now) = (all_tab_dims(&st), st.tab_page);
     drop(st);
 
-    // 9) 0.13.0：顶部维度页签（玩家 / 原版维度 / 自定义维度，超 4 个时左右翻页）、
-    //    左上洞穴层与着色模式/史莱姆控件、右上缩小/放大/网格按钮。
+    // 9) 0.16.0：顶部维度页签保留在左上；原来右上角的全部功能按钮（关闭/标点/回中/
+    //    缩小/放大/网格）搬到最左边第一排，洞穴/自动/模式/史莱姆在左边第二排，
+    //    所有按钮统一 34×22 原版 widget_button，不再在右侧画任何按钮、也不再自绘按钮。
     let tab_total = tab_dims_now.len();
     let (tabs, tab_page) = tab_rects(screen, tab_total, tab_page_now);
     for (slot, rect) in tabs.iter().enumerate() {
@@ -2371,6 +2358,10 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             let _ = draw.widget_button(right, &Text::literal(">"), can_right, false);
         }
     }
+    let side = side_rects(screen);
+    let _ = draw.widget_button(side[0], &Text::literal("x"), true, false);
+    let _ = draw.widget_button(side[1], &Text::literal("W"), true, false);
+    let _ = draw.widget_button(side[2], &Text::literal("P"), true, false);
     let zoom = zoom_rects(screen);
     let _ = draw.widget_button(zoom[0], &Text::literal("-"), true, false);
     let _ = draw.widget_button(zoom[1], &Text::literal("+"), true, false);
@@ -2379,27 +2370,30 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     if grid_now {
         draw.fill([gr[0] + 2.0, gr[1] + gr[3] - 3.0, gr[2] - 4.0, 2.0], 0xFF_55_DD_55);
     }
-    let cave_label = if layer_mode == 0 { "洞穴模式" } else { "返回地表" };
+    // 第二排：洞穴模式开关（按钮上直接写目标状态：未开显示「洞穴」，开了显示「地表」）。
+    let cave_label = if layer_mode == 0 { "洞穴" } else { "地表" };
     let _ = draw.widget_button(layer_toggle_rect(), &Text::literal(cave_label), true, layer_mode != 0);
-    if layer_mode != 0 {
-        let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), true, false);
-        let _ = draw.widget_button(layer_plus_rect(), &Text::literal("+"), true, false);
-        if layer_auto_now {
-            draw.text(&format!("自动Y {}", layer_y), [104.0, 38.0], TEXT, true);
-        } else {
-            draw.text(&format!("Y {}", layer_y), [104.0, 38.0], TEXT, true);
-        }
-        let auto_rect = auto_layer_rect();
-        let _ = draw.widget_button(auto_rect, &Text::literal("自动"), true, layer_auto_now);
-        if layer_auto_now {
-            draw.fill(
-                [auto_rect[0] + 2.0, auto_rect[1] + auto_rect[3] - 3.0, auto_rect[2] - 4.0, 2.0],
-                0xFF_55_DD_55,
-            );
-        }
+    let cave_on = layer_mode != 0;
+    let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), cave_on, false);
+    let _ = draw.widget_button(layer_plus_rect(), &Text::literal("+"), cave_on, false);
+    let auto_rect = auto_layer_rect();
+    let _ = draw.widget_button(auto_rect, &Text::literal("自动"), cave_on, cave_on && layer_auto_now);
+    if cave_on && layer_auto_now {
+        draw.fill(
+            [auto_rect[0] + 2.0, auto_rect[1] + auto_rect[3] - 3.0, auto_rect[2] - 4.0, 2.0],
+            0xFF_55_DD_55,
+        );
     }
-    let mode_label = format!("模式:{}", COLOR_MODES[color_now as usize]);
-    let _ = draw.widget_button(color_mode_rect(), &Text::literal(&mode_label), true, color_now != 0);
+    if cave_on {
+        let y_text = if layer_auto_now {
+            format!("自动Y {}", layer_y)
+        } else {
+            format!("Y {}", layer_y)
+        };
+        draw.text(&y_text, [242.0, 66.0], TEXT, true);
+    }
+    let mode_label = COLOR_MODES[color_now as usize];
+    let _ = draw.widget_button(color_mode_rect(), &Text::literal(mode_label), true, color_now != 0);
     let _ = draw.widget_button(slime_rect(), &Text::literal("史莱姆"), true, slime_now);
     if slime_now {
         let rect = slime_rect();
@@ -2436,11 +2430,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     };
     draw_bar(draw, host, screen, bar_pos, &view_dim);
 
-    // 11) 右上角一列：关闭、标点列表、回到玩家；下面是缩小、放大、网格。按钮一律原版 widget_button。
-    let side = side_rects(screen);
-    let _ = draw.widget_button(side[0], &Text::literal("x"), true, false);
-    let _ = draw.widget_button(side[1], &Text::literal("W"), true, false);
-    let _ = draw.widget_button(side[2], &Text::literal("P"), true, false);
+    // 11) 0.16.0：原右上角按钮已全部移到左侧工具栏，这里不再重复绘制。
 
     // 12) 路点列表（默认收起，W 或按钮打开）。
     let rows = if lock(&STATE).list_open {
@@ -3053,8 +3043,8 @@ fn draw_panel(
 ) -> Vec<(String, [f32; 4])> {
     let width = 208.0_f32.min(screen[0] * 0.42);
     let [_, my, _, mh] = map_rect(screen);
-    // 0.8.1：右侧留出 60 像素给右下角的放大 / 缩小按钮，面板整体左移，别压住它们。
-    let px = (screen[0] - width - 60.0).max(6.0);
+    // 0.16.0：右侧按钮已经全部搬到左边，标点面板直接贴右边缘。
+    let px = (screen[0] - width - 8.0).max(6.0);
     let py = my + 8.0;
     let ph = (mh - 16.0).max(80.0);
     draw.fill([px, py, width, ph], PANEL_BG);
@@ -3451,35 +3441,12 @@ fn draw_dialog(
         }
         draw.fill(*swatch, color);
     }
-    // 0.15.0：八种标点图标按钮——选中加白边，直接点就能选，不必再一个个轮换。
+    // 0.16.0：图标选择改成原版 widget_button（两排共 8 个按钮，选中项前面带 ✓），
+    // 不再自己画深色方块和白色描边；下面 widgets.draw 会把这些原版按钮画出来。
     draw.text("图标", [x + 18.0, y + 170.0], 0xFF_C8_CF_D6, false);
-    let icons = icon_rects(rect);
-    let picked_color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
-    for (index, cell) in icons.iter().enumerate() {
-        if index == dialog.icon as usize {
-            draw.fill(
-                [cell[0] - 2.0, cell[1] - 2.0, cell[2] + 4.0, cell[3] + 4.0],
-                0xFF_F2_F2_F2,
-            );
-            draw.fill(*cell, 0xFF_20_26_30);
-        } else {
-            draw.fill(*cell, 0xFF_16_1C_24);
-        }
-        let cx = cell[0] + cell[2] * 0.5;
-        let cy = cell[1] + cell[3] * 0.5 + 2.0;
-        waypoint_badge_sized(
-            draw,
-            cx,
-            cy,
-            picked_color,
-            index as u8,
-            "A",
-            15.0,
-        );
-    }
     draw.text(
         "回车保存，Esc 取消",
-        [x + 18.0, y + 224.0],
+        [x + 18.0, y + 236.0],
         0xFF_9A_A4_AE,
         false,
     );
@@ -3492,9 +3459,9 @@ fn dialog_widget_rects(screen: [f32; 2]) -> ([f32; 4], [f32; 4], [f32; 4], [f32;
     let [x, y, w, _] = rect;
     let field = [x + 18.0, y + 30.0, w - 36.0, 20.0];
     let y_field = [x + 18.0, y + 80.0, 100.0, 20.0];
-    // 0.15.0：按钮下移到 y+246，给图标选择排留位置。
-    let cancel = [x + w - 18.0 - 96.0, y + 246.0, 96.0, 20.0];
-    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 246.0, 96.0, 20.0];
+    // 0.16.0：按钮下移到 y+260，给两排图标按钮留位置。
+    let cancel = [x + w - 18.0 - 96.0, y + 260.0, 96.0, 20.0];
+    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 260.0, 96.0, 20.0];
     (field, y_field, save, cancel)
 }
 
@@ -3527,9 +3494,21 @@ fn open_dialog_inner(
         return;
     }
     let (field_rect, y_rect, save_rect, cancel_rect) = dialog_widget_rects(screen);
+    let icon = editing.as_ref().map(|(_, _, icon)| *icon).unwrap_or(0);
     let mut widgets = Widgets::new();
     let field = widgets.add_text_field(TextField::new(field_rect, 28));
     let y_field = widgets.add_text_field(TextField::new(y_rect, 6));
+    // 0.16.0：8 个图标选择按钮全部用原版 widget_button；选中的那个标签带 ✓。
+    let mut icon_buttons = Vec::new();
+    for (index, rect) in icon_button_rects(dialog_rect(screen)).iter().enumerate() {
+        let name = waypoints::ICON_NAMES[index];
+        let label = if index == icon as usize {
+            format!("✓ {}", name)
+        } else {
+            name.to_string()
+        };
+        icon_buttons.push(widgets.add_button(Button::new(*rect, Text::literal(label))));
+    }
     let save = widgets.add_button(Button::new(save_rect, Text::literal("保存")));
     let cancel = widgets.add_button(Button::new(cancel_rect, Text::literal("取消")));
     if let Some(field_ref) = widgets.text_field_mut(field) {
@@ -3551,7 +3530,6 @@ fn open_dialog_inner(
     } else {
         waypoints::next_color()
     };
-    let icon = editing.as_ref().map(|(_, _, icon)| *icon).unwrap_or(0);
     lock(&STATE).dialog = Some(Dialog {
         widgets,
         field,
@@ -3560,6 +3538,7 @@ fn open_dialog_inner(
         cancel,
         color,
         icon,
+        icon_buttons,
         pos,
         dim,
         editing: editing.map(|(old_name, _, _)| old_name),
@@ -4052,15 +4031,6 @@ pub(crate) fn mouse_pressed(
     {
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
-            // 0.15.0：图标按钮先判定（在颜色条下面一排）。
-            let icons = icon_rects(dialog_rect(screen));
-            for (index, cell) in icons.iter().enumerate() {
-                if hit(*cell, point) {
-                    dialog.icon = index as u8;
-                    event.cancelled = true;
-                    return Flow::Cancel;
-                }
-            }
             let swatches = swatch_rects(dialog_rect(screen));
             for (index, swatch) in swatches.iter().enumerate() {
                 if hit(*swatch, point) {
@@ -4071,6 +4041,22 @@ pub(crate) fn mouse_pressed(
             }
             let outcome = dialog.widgets.mouse_pressed(host, point, button, event.modifiers);
             match outcome {
+                // 0.16.0：原版图标按钮被点中——换选中项，并把 ✓ 移到对应按钮标签上。
+                Outcome::Pressed(id) if dialog.icon_buttons.iter().any(|bid| *bid == id) => {
+                    if let Some(index) = dialog.icon_buttons.iter().position(|bid| *bid == id) {
+                        dialog.icon = index as u8;
+                        for (i, bid) in dialog.icon_buttons.iter().enumerate() {
+                            if let Some(btn) = dialog.widgets.button_mut(*bid) {
+                                let name = waypoints::ICON_NAMES[i];
+                                btn.label = Text::literal(if i == index {
+                                    format!("✓ {}", name)
+                                } else {
+                                    name.to_string()
+                                });
+                            }
+                        }
+                    }
+                }
                 Outcome::Pressed(id) if id == dialog.save => {
                     drop(st);
                     commit_dialog(host);
