@@ -127,6 +127,10 @@ const COLOR_MODES: [&str; 4] = ["标准", "高度", "群系", "光照"];
 /// 持久化地图缓存：只存地表层（mode 0）的有色格，限制总量避免超大文件。
 const CACHE_MAGIC: &[u8; 8] = b"NCLRMAP2";
 const CACHE_CELL_CAP: usize = 120_000;
+// Independent disk regions retain explored terrain beyond the RAM cache.
+const TILE_EDGE:i32=64;
+const TILE_MAGIC:&[u8;8]=b"NCLRTIL1";
+const TILE_CELLS:usize=(TILE_EDGE*TILE_EDGE) as usize;
 const CACHE_CELL_MIN: usize = 64;
 
 const TEXT: u32 = 0xFFFF_FFFF;
@@ -196,6 +200,8 @@ struct Marker {
 /// 手指一拖整屏的采样点全变了，等于每拖一下都要重新采一遍。
 struct Level {
     cells: HashMap<(i32, i32), Cell>,
+    dirty_tiles:HashSet<(i32,i32)>,
+    disk_seen:HashSet<(i32,i32)>,
     /// 还没采的网格点，由近到远（一圈一圈往外排，不排序）。
     pending: Vec<(i32, i32)>,
     /// `pending` 读到哪了。
@@ -223,6 +229,7 @@ impl Level {
     fn new() -> Self {
         Self {
             cells: HashMap::new(),
+            dirty_tiles:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
             cursor: 0,
             built_cx: 0.0,
@@ -242,7 +249,7 @@ impl Level {
     /// 洞穴带跟着人上下走：人换了高度，之前"这几格是空气"的结论只对旧高度成立，
     /// 全部丢掉重探（有颜色的格子照旧留着，明暗也不动）。丢掉过就返回 true，队列要重排。
     fn shift_band(&mut self, band: i32) -> bool {
-        if (band - self.band_y).abs() < CAVE_SHIFT {
+        if band.abs_diff(self.band_y) < CAVE_SHIFT as u32 {
             return false;
         }
         self.band_y = band;
@@ -270,6 +277,7 @@ impl Level {
 
 /// 缓存层的键：采样间距 + 看哪一层（0 = 地表，1 = Y 层切片）+ 层高。
 type LevelKey = (i32, u8, i32);
+fn layer_key(q:i32,mode:u8,y:i32)->LevelKey{(q,mode,if mode==0{0}else{y})}
 
 /// 一个维度的地图缓存：每个（采样间距, 层级）一份，缩放和换层都不用重新采。
 struct DimCache {
@@ -306,6 +314,7 @@ impl DimCache {
             let victim = self
                 .levels
                 .iter()
+                .filter(|(_,level)|level.dirty_tiles.is_empty())
                 .min_by_key(|(_, level)| level.used)
                 .map(|(other, _)| *other);
             if let Some(victim) = victim {
@@ -545,6 +554,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     let camera = host.camera();
     let mut st = lock(&STATE);
     st.frames = 0;
+    for cache in st.caches.values_mut(){for level in cache.levels.values_mut(){level.repack=0;level.built_cols=-1;}}
     st.tab = 0;
     st.tab_page = 0;
     st.selected = None;
@@ -585,6 +595,7 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
             (st.world_key.clone(), st.dirty)
         };
         if dirty && !key.is_empty() {
+            flush_tiles(host,&key,4);
             save_cache_to(host, &key);
         }
         host.mod_screen_close(MAP_SCREEN);
@@ -727,6 +738,9 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     }
     if mobs && is_open(host) && ticks % 10 == 0 {
         scan_markers(host);
+    }
+    if !is_open(host)&&cfg::cfg().map&&ticks%4==0{
+        background_map(host,ticks as u64);
     }
 }
 
@@ -1473,7 +1487,7 @@ fn load_cache(host: &dyn ClientHost, world_key: &str) {
             if count > CACHE_CELL_CAP * 2 {
                 return;
             }
-            let key: LevelKey = (q, mode, layer_y);
+            let key=layer_key(q,mode,layer_y);
             let mut cells: HashMap<(i32, i32), Cell> = HashMap::with_capacity(count.min(80000));
             for _ in 0..count {
                 let gx = reader.i32();
@@ -1505,10 +1519,15 @@ fn load_cache(host: &dyn ClientHost, world_key: &str) {
             if cells.len() >= CACHE_CELL_MIN {
                 let mut level = Level::new();
                 level.cells = cells;
+                level.dirty_tiles.extend(level.cells.keys().map(|&k|tile_of(k)));
                 level.built_cols = -1;
                 level.built_rows = -1;
                 recompute_shading(&mut level, key);
-                cache.levels.insert(key, level);
+                if let Some(old)=cache.levels.get_mut(&key){
+                    for (k,c) in level.cells {old.cells.entry(k).or_insert(c);}
+                    old.dirty_tiles.extend(level.dirty_tiles);
+                    recompute_shading(old,key);
+                }else{cache.levels.insert(key,level);}
             }
         }
         if !reader.ok {
@@ -1652,6 +1671,7 @@ pub(crate) fn ensure_world(host: &dyn ClientHost) {
         (st.world_key.clone(), st.dirty)
     };
     if !old.is_empty() && was_dirty {
+        flush_tiles(host, &old, 8);
         save_cache_to(host, &old);
     }
     {
@@ -1678,6 +1698,8 @@ pub(crate) fn persist_tick(host: &mut dyn ClientHost) {
     if ticks % 20 == 0 {
         ensure_world(host);
     }
+    let world_key=lock(&STATE).world_key.clone();
+    if !world_key.is_empty(){flush_tiles(host,&world_key,1);}
     if ticks % 600 == 0 {
         let (dirty, key) = {
             let st = lock(&STATE);
@@ -1922,8 +1944,19 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let rows = (rh / cell).ceil() as i32;
     // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
     let q = quantum(step);
-    let layer_key: LevelKey = (q, st.layer_mode, st.layer_y);
+    let layer_key=layer_key(q,st.layer_mode,st.layer_y);
 
+    // Lazily restore explored regions from disk, including inactive dimensions.
+    if can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
+        let world_key=st.world_key.clone();
+        let frame=st.frames;
+        restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,1);
+        // Alternate archive resolution stays compatible with any zoom ratio.
+        if frame%3==0 {
+            let alternate=if q<=2{1}else if q<=8{4}else{16};
+            if alternate!=q{restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),(alternate,layer_key.1,layer_key.2),cx,cz,step,cols,rows,frame,1);}
+        }
+    }
     // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
     let frame = st.frames;
     // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
@@ -2016,6 +2049,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         } = &mut *st;
         let cache = caches.get(&view_dim).unwrap();
         let level = cache.levels.get(&layer_key);
+        let mut others:Vec<_>=cache.levels.keys().filter(|k|k.1==layer_key.1&&k.2==layer_key.2&&**k!=layer_key).copied().collect();
+        others.sort_unstable_by_key(|v|v.0);
         let count = level.map_or(0, |level| level.cells.len());
         let same_view = terrain.dim == view_dim && terrain.key == key;
         // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
@@ -2073,10 +2108,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                         let wx = cx + (cx_px - mx as f64) * scale;
                         let gx = grid(wx, q);
                         // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
-                        let color = level
-                            .cells
-                            .get(&(gx, gz))
-                            .map_or(0, |found| mode_cell_color(found, color_mode));
+                        let color = level.cells.get(&(gx,gz)).filter(|c|c.color!=0).copied()
+                            .or_else(||resolve_local(&cache.levels,&others,q,(gx,gz)))
+                            .map_or(0,|found|mode_cell_color(&found,color_mode));
                         if color != 0 {
                             filled += 1;
                         }
@@ -2491,6 +2525,11 @@ fn scan(
     dragging: bool,
 ) -> (usize, usize) {
     let q = key.0;
+    if !can_open_layer(cache,key){return (0,0)}
+    if cache.levels.get(&key).is_some_and(|l|l.cells.len()>MAX_CELLS_PER_LEVEL){
+        let l=cache.levels.get_mut(&key).unwrap();trim_tiles(l,grid(cx,q),grid(cz,q));
+        if l.cells.len()>MAX_CELLS_PER_LEVEL{return(l.remaining(),l.pending.len())}
+    }
     cache.q = q;
     // 0.8.4：手指正在拖地图时，不重排队列、也不采样。
     // 拖动中视野中心每帧都在动，重排一次就是按圈生成十几万格、再查一遍哈希表，
@@ -2622,8 +2661,7 @@ fn scan(
     }
     level.cursor += processed;
     if level.cells.len() > MAX_CELLS_PER_LEVEL {
-        // 走得太远：这一层整层作废，下次按当前视野重排（内存不能越用越大）。
-        level.clear();
+        trim_tiles(level,grid(cx,q),grid(cz,q));
     }
     (level.remaining(), level.pending.len())
 }
@@ -2820,6 +2858,9 @@ fn insert_cell(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Ce
     } else {
         0
     };
+    if cell.color!=0&&level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light){
+        level.dirty_tiles.insert(tile_of(key));
+    }
     level.cells.insert(key, cell);
     for neighbour in [(key.0, key.1 + 1), (key.0 + 1, key.1)] {
         let Some(other) = level.cells.get(&neighbour) else {
@@ -3612,7 +3653,7 @@ fn surface_y(dim: &str, x: i32, z: i32) -> i32 {
     let st = lock(&STATE);
     if let Some(cache) = st.caches.get(dim) {
         let q = cache.q.max(1);
-        let key = (q, st.layer_mode, st.layer_y);
+        let key=layer_key(q,st.layer_mode,st.layer_y);
         let grid_key = (grid(x as f64, q), grid(z as f64, q));
         if let Some(cell) = cache.levels.get(&key).and_then(|level| level.cells.get(&grid_key)) {
             return cell.top;
@@ -3810,7 +3851,7 @@ fn layer_is_solid(dim: &str, x: i32, z: i32) -> bool {
     let Some(cache) = st.caches.get(dim) else {
         return true;
     };
-    let key = (cache.q.max(1), st.layer_mode, st.layer_y);
+    let key=layer_key(cache.q.max(1),st.layer_mode,st.layer_y);
     let grid_key = (grid(x as f64, key.0), grid(z as f64, key.0));
     cache
         .levels
@@ -4579,4 +4620,127 @@ pub(crate) fn shade_color(rgb: u32, shade: f32) -> u32 {
     let g = (((rgb >> 8) & 0xFF) as f32 * shade) as u32;
     let b = ((rgb & 0xFF) as f32 * shade) as u32;
     0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+// Map archive: files are isolated by save/server, dimension, sampling layer
+// and signed 64×64 grid region. Only already received chunks are read.
+fn tile_of(k:(i32,i32))->(i32,i32){(k.0.div_euclid(TILE_EDGE),k.1.div_euclid(TILE_EDGE))}
+fn tile_name(world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->String{
+ format!("maptile_{:016x}_{:016x}_{}_{}_{}_{}_{}.bin",fnv1a(world.as_bytes()),fnv1a(dim.as_bytes()),key.0,key.1,key.2,tile.0,tile.1)
+}
+fn tile_encode(c:&HashMap<(i32,i32),Cell>,tile:(i32,i32))->Vec<u8>{
+ let mut out=TILE_MAGIC.to_vec();out.extend_from_slice(&0u32.to_le_bytes());let mut n=0u32;
+ for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
+  let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
+  let Some(cell)=c.get(&k).filter(|c|c.color!=0)else{continue};
+  out.extend_from_slice(&((z*TILE_EDGE+x)as u16).to_le_bytes());
+  for v in [cell.y as u32,cell.top as u32,cell.color,cell.biome]{out.extend_from_slice(&v.to_le_bytes());}
+  out.push(cell.sky_light.min(15));out.push(cell.block_light.min(15));n+=1;
+ }}
+ out[8..12].copy_from_slice(&n.to_le_bytes());out
+}
+fn tile_decode(bytes:&[u8],tile:(i32,i32))->Option<HashMap<(i32,i32),Cell>>{
+ if bytes.get(..8)!=Some(&TILE_MAGIC[..])||bytes.len()<12{return None}
+ let n=u32::from_le_bytes(bytes[8..12].try_into().ok()?)as usize;
+ if n>TILE_CELLS||bytes.len()!=12+n*20{return None}
+ let mut cells=HashMap::with_capacity(n);
+ for row in bytes[12..].chunks_exact(20){
+  let i=u16::from_le_bytes(row[..2].try_into().ok()?)as i32;if i>=TILE_EDGE*TILE_EDGE{return None}
+  let k=(tile.0.checked_mul(TILE_EDGE)?.checked_add(i%TILE_EDGE)?,tile.1.checked_mul(TILE_EDGE)?.checked_add(i/TILE_EDGE)?);
+  let u=|i:usize|u32::from_le_bytes(row[i..i+4].try_into().unwrap());
+  let c=Cell{y:u(2)as i32,top:u(6)as i32,color:u(10),shaded:0,biome:u(14),sky_light:row[18].min(15),block_light:row[19].min(15)};
+  if c.color!=0{cells.insert(k,c);}
+ }Some(cells)
+}
+fn read_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->HashMap<(i32,i32),Cell>{
+ ConfigPath::new(&tile_name(world,dim,key,tile)).ok().and_then(|p|host.data_files().read(&p).ok()).and_then(|b|tile_decode(&b,tile)).unwrap_or_default()
+}
+fn write_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32),level:&Level)->bool{
+ let Ok(path)=ConfigPath::new(&tile_name(world,dim,key,tile))else{return false};
+ // Merge existing disk pixels, never discard an explored portion just
+ // because the player has not revisited that part of this tile.
+ let mut merged=read_tile(host,world,dim,key,tile);
+ for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
+  let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
+  if let Some(c)=level.cells.get(&k).filter(|c|c.color!=0){merged.insert(k,*c);}
+ }}
+ host.data_files().write(&path,&tile_encode(&merged,tile)).is_ok()
+}
+fn flush_tiles(host:&dyn ClientHost,world:&str,max:usize){
+ let start=host.millis();let mut st=lock(&STATE);
+ if st.world_key!=world{return}
+ let mut done=0;
+ for (dim,cache) in &mut st.caches{for (&key,level) in &mut cache.levels{
+  while let Some(tile)=level.dirty_tiles.iter().next().copied(){
+   if done>=max||(done>0&&host.millis().saturating_sub(start)>=8){return}
+   if !write_tile(host,world,dim,key,tile,level){return}
+   level.dirty_tiles.remove(&tile);done+=1;
+  }
+ }}
+}
+fn can_open_layer(cache:&DimCache,key:LevelKey)->bool{
+ cache.levels.contains_key(&key)||cache.levels.len()<MAX_LEVELS+4||cache.levels.values().any(|v|v.dirty_tiles.is_empty())
+}
+fn trim_tiles(level:&mut Level,gx:i32,gz:i32){
+ let center=tile_of((gx,gz));let mut counts=HashMap::<(i32,i32),usize>::new();
+ for &k in level.cells.keys(){*counts.entry(tile_of(k)).or_default()+=1;}
+ let mut candidates:Vec<_>=counts.into_iter().filter(|(t,_)|!level.dirty_tiles.contains(t)).collect();
+ candidates.sort_unstable_by_key(|(t,_)|std::cmp::Reverse((t.0 as i64-center.0 as i64).pow(2)+(t.1 as i64-center.1 as i64).pow(2)));
+ let mut remove=HashSet::new();let mut keep=level.cells.len();
+ for(t,n)in candidates{if keep<=MAX_CELLS_PER_LEVEL*3/4{break}remove.insert(t);keep=keep.saturating_sub(n);}
+ if remove.is_empty(){return}
+ level.cells.retain(|&k,_|!remove.contains(&tile_of(k)));
+ level.disk_seen.retain(|t|!remove.contains(t));level.pending.clear();level.cursor=0;level.built_cols=-1;
+}
+#[allow(clippy::too_many_arguments)]
+fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key:LevelKey,cx:f64,cz:f64,step:f64,cols:i32,rows:i32,frame:u64,budget:usize){
+ if world.is_empty()||!can_open_layer(cache,key){return}
+ let q=key.0.max(1);let center=tile_of((grid(cx,q),grid(cz,q)));
+ let a=tile_of((grid(cx-cols as f64*step/2.,q),grid(cz-rows as f64*step/2.,q)));
+ let b=tile_of((grid(cx+cols as f64*step/2.,q),grid(cz+rows as f64*step/2.,q)));
+ let level=cache.level_mut(key,frame);
+ if level.cells.len()>MAX_CELLS_PER_LEVEL{trim_tiles(level,grid(cx,q),grid(cz,q));}
+ if level.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL{return}
+ if level.disk_seen.len()>2048{level.disk_seen.retain(|t|(t.0-center.0).abs()<16&&(t.1-center.1).abs()<16);}
+ let mut missing=Vec::new();
+ for z in a.1.max(center.1-16)..=b.1.min(center.1+16){for x in a.0.max(center.0-16)..=b.0.min(center.0+16){
+  if !level.disk_seen.contains(&(x,z)){missing.push((x,z));}
+ }}
+ missing.sort_unstable_by_key(|t|(t.0-center.0).pow(2)+(t.1-center.1).pow(2));
+ for tile in missing.into_iter().take(budget){
+  if level.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL{break}
+  level.disk_seen.insert(tile);
+  let data=read_tile(host,world,dim,key,tile);let dirty=level.dirty_tiles.contains(&tile);
+  if data.is_empty(){continue}
+  for(k,c)in data{if !level.cells.contains_key(&k){insert_cell(level,key,k,c);}}
+  if !dirty{level.dirty_tiles.remove(&tile);}
+  level.built_cols=-1;
+ }
+}
+fn background_map(host:&dyn ClientHost,frame:u64){
+ let Some(p)=host.local_player()else{return};let Some(world)=p.level(host)else{return};
+ let Some(dim)=world.dimension().id(host)else{return};let Some(pos)=p.entity().position(host)else{return};
+ if pos.iter().any(|x|!x.is_finite()){return}
+ let mut st=lock(&STATE);if st.world_key.is_empty(){return}
+ let world_key=st.world_key.clone();st.current=dim.clone();
+ if !st.dims.contains(&dim){st.dims.push(dim.clone());}
+ let cache=st.caches.entry(dim.clone()).or_insert_with(DimCache::new);
+ if !cache.seeded{cache.center_x=pos[0];cache.center_z=pos[2];cache.seeded=true;}
+ let cave=roofed(&dim);let q=if frame%80==0{16}else if frame%20==0{4}else{1};let key=layer_key(q,if cave{1}else{0},snap_auto_y(pos[1]));let prior_q=cache.q;
+ restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,1);
+ let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);
+ cache.q=prior_q;
+ st.dirty=true;
+}
+#[test]fn map_tiles_are_world_dimension_and_layer_isolated(){
+ assert_eq!(tile_of((-1,-64)),(-1,-1));assert_eq!(tile_of((-65,63)),(-2,0));
+ let a=tile_name("world-a","minecraft:overworld",(1,0,0),(-2,0));
+ assert_ne!(a,tile_name("world-b","minecraft:overworld",(1,0,0),(-2,0)));
+ assert_ne!(a,tile_name("world-a","minecraft:the_end",(1,0,0),(-2,0)));
+ assert_ne!(a,tile_name("world-a","minecraft:overworld",(1,1,0),(-2,0)));
+ let mut cells=HashMap::new();cells.insert((-65,63),Cell{y:80,top:82,color:0xff102030,shaded:0,biome:4,sky_light:15,block_light:7});
+ cells.insert((-64,63),Cell{color:1,..Cell::default()});
+ let data=tile_encode(&cells,(-2,0));let decoded=tile_decode(&data,(-2,0)).unwrap();
+ assert_eq!(decoded.len(),1);assert_eq!(decoded[&(-65,63)].color,0xff102030);assert_eq!(decoded[&(-65,63)].block_light,7);
+ assert!(tile_decode(&data[..data.len()-1],(-2,0)).is_none());
 }
