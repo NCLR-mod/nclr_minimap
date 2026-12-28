@@ -1,7 +1,7 @@
 //! 标点（原 mod 叫路点）：存在本模组自己的 config 里，小地图和大地图都画。
 //!
-//! 一个标点 = 名字 + 世界坐标 + 颜色 + 维度。文件在
-//! `config/nclr_minimap/waypoints.txt`，一行一个：
+//! 一个标点 = 名字 + 世界坐标 + 颜色 + 维度。0.17.0 起每个存档/服务器一个文件，
+//! 在 `config/nclr_minimap/waypoints_<存档/服务器键>.txt`，一行一个：
 //!
 //! ```text
 //! # 名字|x|y|z|颜色|维度
@@ -9,10 +9,11 @@
 //! ```
 //!
 //! 名字里出现 `|` 会把它换成 `_`（写的时候就换），所以读回来不用再转义。
-//! 手写这个文件也能加标点：进游戏前改完，进来就在。
+//! 0.16.0 及以前的全局 `config/nclr_minimap/waypoints.txt` 会在升级后首次进入世界时
+//! 自动迁到该存档自己的文件，随后删除旧文件，不再让所有存档共用一份标点。
 //!
 //! 0.6.0 起 Y 层级是有意义的：建标点时可以填任意一层（看地下矿洞时标那一层）。
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use mod_api::{ClientHost, ConfigPath};
@@ -33,54 +34,36 @@ pub(crate) struct Waypoint {
 pub(crate) const ICON_NAMES: [&str; 8] = ["首字母", "星标", "爱心", "旗帜", "家", "骷髅", "菱形", "十字"];
 
 static LIST: Mutex<Vec<Waypoint>> = Mutex::new(Vec::new());
-static LOADED: AtomicBool = AtomicBool::new(false);
+/// 0.17.0：当前内存里的路点属于哪个存档/服务器（空串＝还没加载过）。
+static ACTIVE_KEY: Mutex<String> = Mutex::new(String::new());
 /// 加路点时轮流用的颜色。
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// 0.15.x 及以前的全局路点文件（所有存档共用，会串档）。0.17.0 起只在首次迁移时读一次。
 const UI_PATH: &str = "nclr_minimap/waypoints.txt";
 
-/// 路点颜色：8 个高饱和色，在灰绿的地形上也读得出来（和原 mod 的色板一致）。
-pub(crate) const COLORS: [u32; 8] = [
-    0xFF_FF_CC_33,
-    0xFF_FF_55_55,
-    0xFF_55_DD_55,
-    0xFF_4C_8C_FF,
-    0xFF_AA_77_FF,
-    0xFF_FF_99_33,
-    0xFF_33_CC_DD,
-    0xFF_F0_F0_F0,
-];
-
-fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 当前维度名（`minecraft:overworld` 这种），拿不到就空串。
-///
-/// `Host::dimension` 直接给名字（`crates/horizon-mod-vocab/src/host/config.rs:62`），
-/// 不用自己去查维度键表。
-fn dimension(host: &dyn ClientHost) -> String {
-    host.dimension().to_string()
-}
-
-/// 读一次文件（每个会话只读一次）。
-pub(crate) fn ensure(host: &dyn ClientHost) {
-    if LOADED.swap(true, Ordering::Relaxed) {
-        return;
+/// 0.17.0：每个存档/服务器一个路点文件，文件名由世界键（存档文件夹名 / 服务器地址）派生。
+fn scoped_path(host: &dyn ClientHost) -> Option<ConfigPath> {
+    let key = crate::map::compute_world_key(host);
+    if key.is_empty() {
+        return None;
     }
-    let Ok(path) = ConfigPath::new(UI_PATH) else {
-        return;
-    };
-    let Ok(bytes) = host.config_files().read(&path) else {
-        return;
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return;
-    };
-    let mut list = lock(&LIST);
-    list.clear();
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    ConfigPath::new(&format!("nclr_minimap/waypoints_{}.txt", safe)).ok()
+}
+
+fn parse_points(text: &str) -> Vec<Waypoint> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -108,7 +91,7 @@ pub(crate) fn ensure(host: &dyn ClientHost) {
             .and_then(|raw| raw.trim().parse::<u8>().ok())
             .unwrap_or(0)
             % ICON_NAMES.len() as u8;
-        list.push(Waypoint {
+        out.push(Waypoint {
             name: if name.trim().is_empty() {
                 "标点".to_string()
             } else {
@@ -120,14 +103,10 @@ pub(crate) fn ensure(host: &dyn ClientHost) {
             icon,
         });
     }
-    NEXT.store(list.len() % COLORS.len(), Ordering::Relaxed);
+    out
 }
 
-fn save(host: &dyn ClientHost) {
-    let Ok(path) = ConfigPath::new(UI_PATH) else {
-        return;
-    };
-    let list = lock(&LIST);
+fn render_points(list: &[Waypoint]) -> String {
     let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)\n");
     for point in list.iter() {
         text.push_str(&format!(
@@ -141,6 +120,93 @@ fn save(host: &dyn ClientHost) {
             point.icon
         ));
     }
+    text
+}
+
+/// 路点颜色：8 个高饱和色，在灰绿的地形上也读得出来（和原 mod 的色板一致）。
+pub(crate) const COLORS: [u32; 8] = [
+    0xFF_FF_CC_33,
+    0xFF_FF_55_55,
+    0xFF_55_DD_55,
+    0xFF_4C_8C_FF,
+    0xFF_AA_77_FF,
+    0xFF_FF_99_33,
+    0xFF_33_CC_DD,
+    0xFF_F0_F0_F0,
+];
+
+fn lock<T>(mutex: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 当前维度名（`minecraft:overworld` 这种），拿不到就空串。
+///
+/// `Host::dimension` 直接给名字（`crates/horizon-mod-vocab/src/host/config.rs:62`），
+/// 不用自己去查维度键表。
+fn dimension(host: &dyn ClientHost) -> String {
+    host.dimension().to_string()
+}
+
+/// 0.17.0：核对当前存档/服务器的世界键；换了世界就立刻换读对应存档的路点文件。
+/// 每次 tick 都可以调（键没变时只做一次字符串比较，不读盘）。
+pub(crate) fn ensure(host: &dyn ClientHost) {
+    let key = crate::map::compute_world_key(host);
+    if key.is_empty() {
+        return;
+    }
+    {
+        let active = lock(&ACTIVE_KEY);
+        if *active == key {
+            return;
+        }
+    }
+    let Some(path) = scoped_path(host) else {
+        return;
+    };
+    let files = host.config_files();
+    let list = match files.read(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            parse_points(&text)
+        }
+        Err(_) => {
+            // 这个存档还没有自己的路点文件：把 0.16.0 及以前的全局 waypoints.txt 迁进来一次。
+            match ConfigPath::new(UI_PATH).ok().and_then(|p| files.read(&p).ok()) {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let migrated = parse_points(&text);
+                    // 先写入当前存档自己的文件；写成功后才删掉全局旧文件，
+                    // 这样别的存档不会继承，失败时也不会丢数据。
+                    if files.write(&path, render_points(&migrated).as_bytes()).is_ok() {
+                        if let Ok(old) = ConfigPath::new(UI_PATH) {
+                            let _ = files.delete(&old);
+                        }
+                    }
+                    migrated
+                }
+                None => Vec::new(),
+            }
+        }
+    };
+    {
+        let mut list_guard = lock(&LIST);
+        *list_guard = list;
+        NEXT.store(list_guard.len() % COLORS.len(), Ordering::Relaxed);
+    }
+    {
+        let mut active = lock(&ACTIVE_KEY);
+        *active = key;
+    }
+}
+
+fn save(host: &dyn ClientHost) {
+    let Some(path) = scoped_path(host) else {
+        return;
+    };
+    let list = lock(&LIST);
+    let text = render_points(&list);
     let _ = host.config_files().write(&path, text.as_bytes());
 }
 

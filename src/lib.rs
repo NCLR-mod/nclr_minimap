@@ -40,12 +40,13 @@ impl Hooks for MinimapMod {
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         cfg::tick(host);
-        waypoints::ensure(host);
         // 上一帧里按下的「关闭」在这里真正关屏幕。
         map::poll_close(host);
         if !host.playing() {
             return;
         }
+        // 0.17.0：标点按存档/服务器分开存取，必须等进入世界拿到 client_server 后再核对世界键。
+        waypoints::ensure(host);
         // 传送后目标区块才加载出来时，落回真正的安全高度（0.11.3）。
         map::poll_landing(host);
         // 0.13.0：地图持久化（每 20 tick 核对存档、600 tick 自动存脏缓存）+ 低频雷达/死亡点标点。

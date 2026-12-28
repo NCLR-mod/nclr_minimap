@@ -1349,7 +1349,7 @@ fn cache_file_name(world_key: &str) -> String {
     format!("mapcache_{}.bin", compact_key(world_key))
 }
 
-fn compute_world_key(host: &dyn ClientHost) -> String {
+pub(crate) fn compute_world_key(host: &dyn ClientHost) -> String {
     if let Some(server) = host.client_session().client_server() {
         if let Some(folder) = server.save_folder {
             let hash = fnv1a(folder.as_bytes());

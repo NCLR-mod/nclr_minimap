@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.16.0"
-description = "0.16.0：世界地图界面与对齐修复——地形按屏幕中心/边框精确映射并在任意放大比例下严格对齐、去掉地图上的标点光柱、原右上角全部功能按钮（关闭/标点/回中/缩小/放大/网格）移到最左侧并与原按钮统一 34×22、洞穴/自动/模式/史莱姆也统一成同尺寸原版 widget_button、标点对话框图标选择改为原版按钮两排不再自绘；保留 0.15.0 的小图标/常显名字/洞穴自动层/传送落脚点修复。"
+version = "0.17.0"
+description = "0.17.0：标点按存档/服务器独立保存——每个世界只读写自己 config/nclr_minimap/waypoints_<世界键>.txt，修复标点跨存档串显示；升级后旧全局 waypoints.txt 会自动迁移到升级后打开的第一个存档并删除旧文件；保留 0.16.0 的世界地图缩放对齐、去标点光柱、左上统一原版按钮与图标按钮。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "99b86e6a79a6d3a0e40e485ff0211d9f568a429a7293e9881eac6b11042a431b25c7d251e66f0fd806fc5e2f016aaf747955660f4fcdcdd3c179904a818dd135"
+sha512 = "a4cb40b0a64b38e4b0afb4bc7bb18e93f0414bc66aa265a1edf0cf834e5214dda77cf161340f0a970bf1685e995ea3b946c557bb5cc62165785a8414fbf546af"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
