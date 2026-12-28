@@ -15,6 +15,7 @@ mod hud;
 mod map;
 mod profiles;
 mod waypoints;
+mod waypoint_coords;
 
 use mod_api::{
     ClientHost, ClientTickPreEvent, ClientLevelUnloadEvent, ClientStoppingEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext,
@@ -88,6 +89,7 @@ impl Hooks for MinimapMod {
     }
     fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
         map::checkpoint_lifecycle(host);
+        waypoint_coords::clear();
     }
 
     /// 角落小地图交给引擎绘制（与 Xaero 移植版相同）。

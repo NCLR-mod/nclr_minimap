@@ -88,7 +88,7 @@ fn render_points(list: &[Waypoint]) -> String {
     let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)\n");
     for point in list.iter() {
         text.push_str(&format!(
-            "{}|{:.2}|{:.2}|{:.2}|{:08X}|{}|{}\n",
+            "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}\n",
             point.name.replace('|', "_"),
             point.pos[0],
             point.pos[1],
@@ -160,6 +160,13 @@ fn edit<T>(host:&dyn ClientHost,change:impl FnOnce(&mut Vec<Waypoint>)->Option<T
     if !ensure(host){return None}let key=crate::map::compute_world_key(host);
     if key.is_empty()||*lock(&ACTIVE_KEY)!=key{return None}
     transact(host.config_files(),&key,&mut lock(&LIST),change)
+}
+
+/// Distinct dimensions for the editor without cloning every waypoint.
+pub(crate) fn distinct_dimensions(max:usize)->Vec<String>{
+ let mut out=Vec::new();for point in lock(&LIST).iter(){
+  if !out.contains(&point.dim){out.push(point.dim.clone());if out.len()>=max{break}}
+ }out
 }
 
 /// 当前维度该显示的路点（角落小地图用）。
@@ -293,6 +300,12 @@ mod tests {
   fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("must not delete unscoped archive")}
  }
  fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4}}
+ #[test]fn legacy_and_precise_waypoints_keep_coordinate_precision(){
+  let old=parse_points("Home|-32.50|64.00|127.25|FFFFAA00|minecraft:overworld|4").unwrap();
+  assert_eq!(old[0].pos,[-32.5,64.,127.25]);let mut p=point("Precise");p.pos=[-123.456789,64.0625,0.123456];p.dim="custom:dimension".into();
+  let result=parse_points(&render_points(&[p.clone()])).unwrap();
+  assert_eq!(result[0].pos,p.pos);assert_eq!(result[0].dim,p.dim);assert_eq!(result[0].icon,4);
+ }
  #[test]fn failed_waypoint_write_rolls_back_memory_and_disk(){
   let f=Files::default();let key="sp_A_1234";let other="sp_B_5678";let mut list=vec![point("Home")];
   let path=scoped_path(key).unwrap();f.write(&path,render_points(&list).as_bytes()).unwrap();let original=f.read(&path).unwrap();

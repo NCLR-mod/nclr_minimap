@@ -53,6 +53,7 @@ use mod_api::{
 
 use crate::cfg;
 use crate::waypoints;
+use crate::waypoint_coords as wc;
 
 /// 本模组那张屏幕的 id。`host.mod_screen()` 报的就是它。
 pub(crate) const MAP_SCREEN: &str = "nclr_minimap:map";
@@ -423,8 +424,11 @@ struct Menu {
 struct Dialog {
     widgets: Widgets,
     field: WidgetId,
-    /// Y 层级输入框（0.6.0 新增）。
-    y_field: WidgetId,
+    // X/Y/Z are all editable; dimension conversion never guesses Y.
+    coords: [WidgetId;3],
+    dim_prev:WidgetId, dim_next:WidgetId, auto_button:WidgetId,
+    dim_choices:Vec<String>, auto:bool, anchor:Option<wc::Anchor>,
+    warning:String, archive:String, screen:[f32;2],
     save: WidgetId,
     cancel: WidgetId,
     color: usize,
@@ -432,7 +436,6 @@ struct Dialog {
     icon: u8,
     /// 0.16.0：8 个图标选择按钮的 WidgetId（原版 widget_button，不再自绘）。
     icon_buttons: Vec<WidgetId>,
-    pos: [f64; 3],
     dim: String,
     /// 0.12.0：编辑已有标点时存旧名字；新建时为 None。
     editing: Option<String>,
@@ -855,42 +858,32 @@ fn layer_plus_rect() -> [f32; 4] {
     tool_rect(8)
 }
 
-fn dialog_rect(screen: [f32; 2]) -> [f32; 4] {
-    let w = (screen[0] * 0.62).clamp(380.0, 640.0);
-    // 0.16.0：标点图标改成原版按钮两排，对话框加高到 296。
-    let h = 296.0_f32.min(screen[1] - 40.0);
-    [(screen[0] - w) * 0.5, (screen[1] - h) * 0.5, w, h]
+fn dialog_rect(screen:[f32;2])->[f32;4]{
+ let w=(screen[0]-12.).clamp(1.,520.);let h=(screen[1]-12.).clamp(1.,256.);
+ [(screen[0]-w)*0.5,(screen[1]-h)*0.5,w,h]
 }
-
-fn swatch_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
-    let mut out = [[0.0; 4]; 8];
-    let y = dialog[1] + 132.0;
-    let mut i = 0;
-    while i < 8 {
-        out[i] = [dialog[0] + 18.0 + i as f32 * 34.0, y, 28.0, 28.0];
-        i += 1;
-    }
-    out
+fn dialog_y(d:[f32;4],y:f32)->f32{d[1]+y*d[3]/256.}
+fn dialog_row(d:[f32;4],x:f32,y:f32,w:f32,h:f32)->[f32;4]{
+ [d[0]+x,dialog_y(d,y),w.max(1.),(h*d[3]/256.).max(1.)]
 }
-
-/// 0.16.0：对话框里的 8 个图标选择按钮（原版 widget_button，两排各 4 个）。
-fn icon_button_rects(dialog: [f32; 4]) -> [[f32; 4]; 8] {
-    let mut out = [[0.0; 4]; 8];
-    let gap = 4.0_f32;
-    let bw = (dialog[2] - 36.0 - gap * 3.0) / 4.0;
-    let mut i = 0;
-    while i < 8 {
-        let col = (i % 4) as f32;
-        let row = (i / 4) as f32;
-        out[i] = [
-            dialog[0] + 18.0 + col * (bw + gap),
-            dialog[1] + 184.0 + row * 24.0,
-            bw,
-            20.0,
-        ];
-        i += 1;
-    }
-    out
+#[derive(Clone,Copy)]
+struct DialogLayout{rect:[f32;4],name:[f32;4],coords:[[f32;4];3],prev:[f32;4],next:[f32;4],auto:[f32;4],save:[f32;4],cancel:[f32;4]}
+fn dialog_widget_rects(screen:[f32;2])->DialogLayout{
+ let d=dialog_rect(screen);let pad=8.;let inner=(d[2]-2.*pad).max(1.);let gap=4.;let c=((inner-2.*gap)/3.).max(1.);
+ let small=(inner*0.13).clamp(1.,40.);let half=((inner-gap)/2.).max(1.);
+ DialogLayout{rect:d,name:dialog_row(d,pad,22.,inner,20.),
+ coords:std::array::from_fn(|i|dialog_row(d,pad+i as f32*(c+gap),55.,c,20.)),
+ prev:dialog_row(d,pad,86.,small,20.),next:dialog_row(d,pad+inner-small,86.,small,20.),
+ auto:dialog_row(d,pad,112.,inner,20.),
+ save:dialog_row(d,pad,230.,half,20.),cancel:dialog_row(d,pad+half+gap,230.,half,20.)}
+}
+fn swatch_rects(d:[f32;4])->[[f32;4];8]{
+ let inner=(d[2]-16.).max(1.);let slot=inner/8.;let w=(slot-4.).max(1.).min(32.);
+ std::array::from_fn(|i|dialog_row(d,8.+i as f32*slot+(slot-w)*0.5,146.,w,17.))
+}
+fn icon_button_rects(d:[f32;4])->[[f32;4];8]{
+ let gap=4.;let w=((d[2]-16.-3.*gap)/4.).max(1.);
+ std::array::from_fn(|i|dialog_row(d,8.+(i%4)as f32*(w+gap),176.+(i/4)as f32*23.,w,20.))
 }
 
 fn hit(rect: [f32; 4], point: [f32; 2]) -> bool {
@@ -1662,7 +1655,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     if !checkpoint_active(host){return false}
     {
         let mut st=lock(&STATE);
-        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;st.dialog=None;st.drag=None;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
+        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}st.drag=None;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
     }
     panel_reset(host);
     if key.is_empty(){return false}
@@ -1671,6 +1664,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
 }
 pub(crate) fn persist_tick(host:&mut dyn ClientHost){
     let ticks=cfg::ticks();let _=ensure_world(host);
+    if ticks%40==0 {let archive=compute_world_key(host);wc::observe(host,&archive);}
     let (key,blocked)={let st=lock(&STATE);(st.world_key.clone(),st.storage_blocked)};
     if !key.is_empty(){if blocked&&ticks%40==0&&compute_world_key(host)==key{load_cache(host,&key);}flush_tiles(host,&key,1);finish_recovery(host);}
     if ticks%4==0{trim_global(&mut lock(&STATE));}
@@ -1835,12 +1829,8 @@ fn biome_at(host: &dyn ClientHost, pos: [i32; 3]) -> String {
 }
 
 /// 主世界 ↔ 下界的坐标换算（1:8），末地没有对应。
-fn destination(world: [i32; 3], dim: &str) -> Option<(i32, i32)> {
-    match dim {
-        "minecraft:overworld" => Some((world[0] / 8, world[2] / 8)),
-        "minecraft:the_nether" => Some((world[0] * 8, world[2] * 8)),
-        _ => None,
-    }
+fn destination(world:[i32;3],dim:&str,archive:&str)->Option<(i32,i32)>{
+ wc::portal_block(world,dim,archive)
 }
 
 // ── 画 ───────────────────────────────────────────────────────────
@@ -3441,14 +3431,14 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
         true,
     );
     if header > 30.0 {
-        if let Some((dx, dz)) = destination(menu.world, &menu.dim) {
+        if let Some((dx, dz)) = destination(menu.world, &menu.dim, &st.world_key) {
             let label = if menu.dim == "minecraft:the_nether" {
                 "下界传送门 → 主世界"
             } else {
                 "主世界 → 下界"
             };
             draw.text(
-                &format!("{}: {} {} {}", label, dx, menu.world[1], dz),
+                &format!("{}: X {} Z {}（Y 待确认）", label, dx, dz),
                 [x + 12.0, coords_y + 14.0],
                 LAVENDER,
                 true,
@@ -3524,197 +3514,131 @@ fn draw_notice(draw: &mut dyn DrawContext, screen: [f32; 2], clock: u64) {
     draw.text(text, [x + 10.0, y + 6.0], TEXT, true);
 }
 
-fn draw_dialog(
-    draw: &mut dyn DrawContext,
-    host: &dyn ClientHost,
-    screen: [f32; 2],
-    mouse: [f32; 2],
-) {
-    let mut st = lock(&STATE);
-    let Some(dialog) = st.dialog.as_mut() else {
-        return;
-    };
-    let rect = dialog_rect(screen);
-    let [x, y, w, h] = rect;
-    draw.fill([0.0, 0.0, screen[0], screen[1]], 0xB0_00_00_00);
-    draw.fill([x, y, w, h], 0xF4_1A_20_28);
-    draw.fill([x, y, w, 1.0], PANEL_LINE);
-    draw.fill([x, y + h - 1.0, w, 1.0], PANEL_LINE);
-    draw.fill([x, y, 1.0, h], PANEL_LINE);
-    draw.fill([x + w - 1.0, y, 1.0, h], PANEL_LINE);
-    draw.text(
-        if dialog.editing.is_some() { "编辑标点" } else { "标点名称" },
-        [x + 18.0, y + 12.0],
-        TEXT,
-        true,
-    );
-    draw.text("Y 层级", [x + 18.0, y + 62.0], 0xFF_C8_CF_D6, false);
-    draw.text(
-        "地表直接填；想标矿洞就填那一层的高度（-64 到 320）",
-        [x + 130.0, y + 62.0],
-        0xFF_9A_A4_AE,
-        false,
-    );
-    draw.text("颜色", [x + 18.0, y + 112.0], 0xFF_C8_CF_D6, false);
-    // 八个色块：选中的加一圈白边（和原 mod 一样）。
-    let swatches = swatch_rects(rect);
-    for (index, swatch) in swatches.iter().enumerate() {
-        let color = waypoints::COLORS[index % waypoints::COLORS.len()];
-        if index == dialog.color {
-            draw.fill(
-                [swatch[0] - 2.0, swatch[1] - 2.0, swatch[2] + 4.0, swatch[3] + 4.0],
-                0xFF_F2_F2_F2,
-            );
-        }
-        draw.fill(*swatch, color);
-    }
-    // 0.16.0：图标选择改成原版 widget_button（两排共 8 个按钮，选中项前面带 ✓），
-    // 不再自己画深色方块和白色描边；下面 widgets.draw 会把这些原版按钮画出来。
-    draw.text("图标", [x + 18.0, y + 170.0], 0xFF_C8_CF_D6, false);
-    draw.text(
-        "回车保存，Esc 取消",
-        [x + 18.0, y + 236.0],
-        0xFF_9A_A4_AE,
-        false,
-    );
-    let _ = dialog.widgets.draw(draw, host, mouse);
+fn fit_text(draw:&dyn DrawContext,value:&str,max:f32)->String{
+ let mut text=value.to_owned();
+ while !text.is_empty()&&draw.text_width(&text)>max{text.pop();}
+ text
 }
-
-/// 对话框里那些控件的矩形：建的时候和画的时候都走这一份。
-fn dialog_widget_rects(screen: [f32; 2]) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
-    let rect = dialog_rect(screen);
-    let [x, y, w, _] = rect;
-    let field = [x + 18.0, y + 30.0, w - 36.0, 20.0];
-    let y_field = [x + 18.0, y + 80.0, 100.0, 20.0];
-    // 0.16.0：按钮下移到 y+260，给两排图标按钮留位置。
-    let cancel = [x + w - 18.0 - 96.0, y + 260.0, 96.0, 20.0];
-    let save = [x + w - 18.0 - 96.0 * 2.0 - 8.0, y + 260.0, 96.0, 20.0];
-    (field, y_field, save, cancel)
+fn layout_dialog(dialog:&mut Dialog,screen:[f32;2]){
+ if dialog.screen==screen{return}
+ let l=dialog_widget_rects(screen);dialog.screen=screen;
+ if let Some(f)=dialog.widgets.text_field_mut(dialog.field){f.rect=l.name;}
+ for(i,id)in dialog.coords.into_iter().enumerate(){if let Some(f)=dialog.widgets.text_field_mut(id){f.rect=l.coords[i];}}
+ for (id,rect) in [(dialog.dim_prev,l.prev),(dialog.dim_next,l.next),(dialog.auto_button,l.auto),(dialog.save,l.save),(dialog.cancel,l.cancel)]{
+  if let Some(b)=dialog.widgets.button_mut(id){b.rect=rect;}
+ }
+ for(i,rect)in icon_button_rects(l.rect).into_iter().enumerate(){if let Some(b)=dialog.widgets.button_mut(dialog.icon_buttons[i]){b.rect=rect;}}
 }
-
-fn open_dialog(host: &dyn ClientHost, pos: [f64; 3], dim: String) {
-    open_dialog_inner(host, pos, dim, None);
+fn draw_dialog(draw:&mut dyn DrawContext,host:&dyn ClientHost,screen:[f32;2],mouse:[f32;2]){
+ let mut st=lock(&STATE);let Some(dialog)=st.dialog.as_mut()else{return};layout_dialog(dialog,screen);
+ let l=dialog_widget_rects(screen);let [x,y,w,h]=l.rect;let d=l.rect;
+ draw.fill([0.,0.,screen[0],screen[1]],0xB0000000);draw.fill(d,0xF41A2028);
+ draw.fill([x,y,w,1.],PANEL_LINE);draw.fill([x,y+h-1.,w,1.],PANEL_LINE);
+ draw.text(if dialog.editing.is_some(){"编辑标点"}else{"新建标点"},[x+8.,dialog_y(d,5.)],TEXT,true);
+ for (i,label) in ["X","Y","Z"].into_iter().enumerate(){draw.text(label,[l.coords[i][0]+2.,dialog_y(d,43.)],TEXT_DIM,false);}
+ let dim=if dialog.dim.is_empty(){"所有维度".to_owned()}else{format!("维度：{}",dimension_name(&dialog.dim))};
+ let dim=fit_text(draw,&dim,(l.next[0]-l.prev[0]-l.prev[2]-8.).max(1.));
+ draw.text(&dim,[x+(w-draw.text_width(&dim))*0.5,dialog_y(d,92.)],GOLD,true);
+ let message=if dialog.warning.is_empty(){"Y 不自动换算；请核对目标高度"}else{&dialog.warning};
+ let message=fit_text(draw,message,w-16.);
+ draw.text(&message,[x+8.,dialog_y(d,134.)],if dialog.warning.is_empty(){TEXT_DIM}else{GOLD},false);
+ for(index,r)in swatch_rects(d).into_iter().enumerate(){
+  if index==dialog.color{draw.fill([r[0]-1.,r[1]-1.,r[2]+2.,r[3]+2.],0xFFF2F2F2);}
+  draw.fill(r,waypoints::COLORS[index]);
+ }
+ draw.text("图标",[x+8.,dialog_y(d,165.)],TEXT_DIM,false);
+ let _=dialog.widgets.draw(draw,host,mouse);
 }
-
-/// 0.12.0：编辑已有标点（旧名字、Y、颜色预填）；0.15.0 连图标一起预填。
-fn open_edit_dialog(host: &dyn ClientHost, name: &str) {
-    let Some(point) = waypoints::find(name) else {
-        return;
-    };
-    let pos = [point.pos[0], point.pos[1], point.pos[2]];
-    open_dialog_inner(
-        host,
-        pos,
-        point.dim.clone(),
-        Some((point.name.clone(), point.color, point.icon)),
-    );
+fn open_dialog(host:&dyn ClientHost,pos:[f64;3],dim:String){open_dialog_inner(host,pos,dim,None);}
+fn open_edit_dialog(host:&dyn ClientHost,name:&str){
+ let Some(point)=waypoints::find(name)else{return};
+ open_dialog_inner(host,point.pos,point.dim.clone(),Some((point.name,point.color,point.icon)));
 }
-
-fn open_dialog_inner(
-    host: &dyn ClientHost,
-    pos: [f64; 3],
-    dim: String,
-    editing: Option<(String, u32, u8)>,
-) {
-    let screen = *lock(&LAST_SCREEN);
-    if screen[0] <= 0.0 {
-        return;
-    }
-    let (field_rect, y_rect, save_rect, cancel_rect) = dialog_widget_rects(screen);
-    let icon = editing.as_ref().map(|(_, _, icon)| *icon).unwrap_or(0);
-    let mut widgets = Widgets::new();
-    let field = widgets.add_text_field(TextField::new(field_rect, 28));
-    let y_field = widgets.add_text_field(TextField::new(y_rect, 6));
-    // 0.16.0：8 个图标选择按钮全部用原版 widget_button；选中的那个标签带 ✓。
-    let mut icon_buttons = Vec::new();
-    for (index, rect) in icon_button_rects(dialog_rect(screen)).iter().enumerate() {
-        let name = waypoints::ICON_NAMES[index];
-        let label = if index == icon as usize {
-            format!("✓ {}", name)
-        } else {
-            name.to_string()
-        };
-        icon_buttons.push(widgets.add_button(Button::new(*rect, Text::literal(label))));
-    }
-    let save = widgets.add_button(Button::new(save_rect, Text::literal("保存")));
-    let cancel = widgets.add_button(Button::new(cancel_rect, Text::literal("取消")));
-    if let Some(field_ref) = widgets.text_field_mut(field) {
-        if let Some((old_name, _, _)) = &editing {
-            field_ref.set_value(old_name);
-        } else {
-            field_ref.set_value(&format!("标点 {}", waypoints::count() + 1));
-        }
-    }
-    if let Some(field_ref) = widgets.text_field_mut(y_field) {
-        field_ref.set_value(&format!("{}", pos[1].floor() as i32));
-    }
-    widgets.set_focus(host, Some(field));
-    let color = if let Some((_, old_color, _)) = &editing {
-        waypoints::COLORS
-            .iter()
-            .position(|c| *c == *old_color)
-            .unwrap_or_else(|| waypoints::next_color())
-    } else {
-        waypoints::next_color()
-    };
-    lock(&STATE).dialog = Some(Dialog {
-        widgets,
-        field,
-        y_field,
-        save,
-        cancel,
-        color,
-        icon,
-        icon_buttons,
-        pos,
-        dim,
-        editing: editing.map(|(old_name, _, _)| old_name),
-    });
+fn open_dialog_inner(host:&dyn ClientHost,pos:[f64;3],dim:String,editing:Option<(String,u32,u8)>){
+ let screen=*lock(&LAST_SCREEN);if screen[0]<=0.||screen[1]<=0.{return}
+ let archive=compute_world_key(host);if archive.is_empty(){return}wc::observe(host,&archive);
+ let mut choices=vec!["minecraft:overworld".to_owned(),"minecraft:the_nether".to_owned(),"minecraft:the_end".to_owned()];
+ let seen={lock(&STATE).dims.iter().take(64).cloned().collect::<Vec<_>>()};
+ for candidate in std::iter::once(dim.clone()).chain(seen).chain(waypoints::distinct_dimensions(64)){
+  if choices.len()<64&&!choices.contains(&candidate)&&(candidate.is_empty()||candidate.len()<=128&&mod_api::Identifier::parse(&candidate).is_ok()){choices.push(candidate);}
+ }
+ if !choices.contains(&dim){return}
+ let l=dialog_widget_rects(screen);let icon=editing.as_ref().map(|(_,_,icon)|*icon).unwrap_or(0);
+ let mut widgets=Widgets::new();let field=widgets.add_text_field(TextField::new(l.name,28));
+ let coords=std::array::from_fn(|i|widgets.add_text_field(TextField::new(l.coords[i],18)));
+ let dim_prev=widgets.add_button(Button::new(l.prev,Text::literal("<")));
+ let dim_next=widgets.add_button(Button::new(l.next,Text::literal(">")));
+ let auto_button=widgets.add_button(Button::new(l.auto,Text::literal("✓ 自动换算 X/Z")));
+ let mut icon_buttons=Vec::new();
+ for(index,rect)in icon_button_rects(l.rect).into_iter().enumerate(){
+  let name=waypoints::ICON_NAMES[index];let label=if index==icon as usize{format!("✓ {}",name)}else{name.into()};
+  icon_buttons.push(widgets.add_button(Button::new(rect,Text::literal(label))));
+ }
+ let save=widgets.add_button(Button::new(l.save,Text::literal("保存")));
+ let cancel=widgets.add_button(Button::new(l.cancel,Text::literal("取消")));
+ let name=editing.as_ref().map(|(n,_,_)|n.clone()).unwrap_or_else(||format!("标点 {}",waypoints::count()+1));
+ if let Some(f)=widgets.text_field_mut(field){f.set_value(&name);f.message="标点名称".into();}
+ for(i,id)in coords.into_iter().enumerate(){if let Some(f)=widgets.text_field_mut(id){f.set_value(&wc::format_coord(pos[i]));f.message=["X 横坐标","Y 高度","Z 纵坐标"][i].into();}}
+ widgets.set_focus(host,Some(field));
+ let color=editing.as_ref().and_then(|(_,old,_)|waypoints::COLORS.iter().position(|c|c==old)).unwrap_or_else(waypoints::next_color);
+ lock(&STATE).dialog=Some(Dialog{widgets,field,coords,dim_prev,dim_next,auto_button,dim_choices:choices,auto:true,anchor:None,warning:String::new(),archive,screen,save,cancel,color,icon,icon_buttons,dim,editing:editing.map(|(n,_,_)|n)});
 }
-
-fn commit_dialog(host: &dyn ClientHost) {
-    let Some(dialog) = lock(&STATE).dialog.take() else {
-        return;
-    };
-    let typed = dialog
-        .widgets
-        .text_field(dialog.field)
-        .map(|field| field.value().trim().to_string())
-        .unwrap_or_default();
-    let name = if typed.is_empty() {
-        dialog
-            .editing
-            .clone()
-            .unwrap_or_else(|| format!("标点 {}", waypoints::count() + 1))
-    } else {
-        typed
-    };
-    // Y 层级：填了数字就用它，填的不是数字就退回点的那一格的高度。
-    let typed_y = dialog
-        .widgets
-        .text_field(dialog.y_field)
-        .map(|field| field.value().trim().to_string())
-        .unwrap_or_default();
-    let y = typed_y
-        .parse::<i32>()
-        .map(|value| value.clamp(MIN_LAYER_Y, MAX_LAYER_Y))
-        .unwrap_or(dialog.pos[1].floor() as i32);
-    let color = waypoints::COLORS[dialog.color % waypoints::COLORS.len()];
-    let pos = [dialog.pos[0], y as f64, dialog.pos[2]];
-    let saved = if let Some(old) = dialog.editing.as_deref() {
-        waypoints::update(host, old, &name, pos, color, &dialog.dim, dialog.icon)
-    } else {
-        waypoints::add_named_icon(host, &name, pos, color, &dialog.dim, dialog.icon)
-    };
-    if let Some(saved) = saved {
-        let mut st = lock(&STATE);
-        let clock = st.frames;
-        st.selected = Some(saved);
-        let text = if dialog.editing.is_some() { "标点已更新" } else { "标点已保存" };
-        st.notice = Some((text.to_string(), clock));
-    } else {
-        lock(&STATE).dialog=Some(dialog);say("标点没有保存，原记录仍保留");
-    }
+fn coordinate_fields(dialog:&Dialog)->[String;3]{dialog.coords.map(|id|dialog.widgets.text_field(id).map(|f|f.value().trim().to_owned()).unwrap_or_default())}
+fn cycle_dialog_dim(dialog:&mut Dialog,direction:i32){
+ let len=dialog.dim_choices.len();if len<2{return}
+ let i=dialog.dim_choices.iter().position(|d|d==&dialog.dim).unwrap_or(0);
+ let next=dialog.dim_choices[(i as i32+direction).rem_euclid(len as i32)as usize].clone();
+ let raw=coordinate_fields(dialog);
+ let Some(mut anchor)=wc::anchor_for(dialog.anchor.as_ref(),&dialog.dim,[raw[0].clone(),raw[2].clone()])else{
+  dialog.warning="请输入有效 X/Z 再切换维度".into();return
+ };
+ if dialog.auto{
+  let from=wc::lookup(&dialog.archive,&anchor.dim);let to=wc::lookup(&dialog.archive,&next);
+  match wc::convert(anchor.pos,from,to){
+   Ok((pos,observed))=>{
+    let fields=pos.map(wc::format_coord);
+    for(i,id)in [dialog.coords[0],dialog.coords[2]].into_iter().enumerate(){if let Some(f)=dialog.widgets.text_field_mut(id){f.set_value(&fields[i]);}}
+    anchor.rendered=fields;dialog.anchor=Some(anchor);
+    dialog.warning=if observed{"实际维度比例已换算；Y 请核对"}else{"按原版默认比例换算；Y 请核对"}.into();
+   }
+   Err(wc::ConvertError::Unknown)=>{dialog.anchor=None;dialog.warning="未知维度比例，X/Z 保持；请手动核对".into();}
+   Err(wc::ConvertError::OutOfBounds)=>{dialog.warning="换算超出边界，请修改 X/Z 或关闭自动".into();return}
+  }
+ }else{dialog.anchor=None;dialog.warning="已保留 X/Y/Z；请核对新维度".into();}
+ dialog.dim=next;
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum DialogAction{Stay,Save,Cancel}
+fn dialog_button(dialog:&mut Dialog,id:WidgetId)->DialogAction{
+ if let Some(index)=dialog.icon_buttons.iter().position(|bid|*bid==id){
+  dialog.icon=index as u8;
+  for(i,bid)in dialog.icon_buttons.iter().enumerate(){
+   if let Some(btn)=dialog.widgets.button_mut(*bid){let name=waypoints::ICON_NAMES[i];btn.label=Text::literal(if i==index{format!("✓ {}",name)}else{name.to_string()});}
+  }
+ }else if id==dialog.dim_prev{cycle_dialog_dim(dialog,-1);}
+ else if id==dialog.dim_next{cycle_dialog_dim(dialog,1);}
+ else if id==dialog.auto_button{
+  dialog.auto=!dialog.auto;dialog.anchor=None;dialog.warning.clear();
+  if let Some(btn)=dialog.widgets.button_mut(dialog.auto_button){btn.label=Text::literal(if dialog.auto{"✓ 自动换算 X/Z"}else{"保留坐标 · 手动换算"});}
+ }else if id==dialog.save{return DialogAction::Save}
+ else if id==dialog.cancel{return DialogAction::Cancel}
+ DialogAction::Stay
+}
+fn commit_dialog(host:&dyn ClientHost){
+ let Some(mut dialog)=lock(&STATE).dialog.take()else{return};
+ if compute_world_key(host)!=dialog.archive{dialog.widgets.set_focus(host,None);say("档案已切换，未保存标点");return}
+ let raw=coordinate_fields(&dialog);
+ let (Some(x),Some(y),Some(z))=(wc::parse_xz(&raw[0]),wc::parse_y(&raw[1]),wc::parse_xz(&raw[2]))else{
+  dialog.warning="坐标无效：请填写范围内的数字".into();lock(&STATE).dialog=Some(dialog);return
+ };
+ let typed=dialog.widgets.text_field(dialog.field).map(|f|f.value().trim().to_owned()).unwrap_or_default();
+ let name=if typed.is_empty(){dialog.editing.clone().unwrap_or_else(||format!("标点 {}",waypoints::count()+1))}else{typed};
+ let color=waypoints::COLORS[dialog.color%waypoints::COLORS.len()];let pos=[x,y,z];
+ let saved=if let Some(old)=dialog.editing.as_deref(){waypoints::update(host,old,&name,pos,color,&dialog.dim,dialog.icon)}else{waypoints::add_named_icon(host,&name,pos,color,&dialog.dim,dialog.icon)};
+ if let Some(saved)=saved{
+  dialog.widgets.set_focus(host,None);let mut st=lock(&STATE);let clock=st.frames;st.selected=Some(saved);
+  st.notice=Some((if dialog.editing.is_some(){"标点已更新"}else{"标点已保存"}.into(),clock));
+ }else{dialog.warning="标点没有保存，原记录仍保留".into();lock(&STATE).dialog=Some(dialog);}
 }
 
 // ── 输入 ─────────────────────────────────────────────────────────
@@ -3976,9 +3900,9 @@ fn center_waypoint(name:&str){
  st.terrain=Terrain::new();st.selected=Some(name.to_string());st.dirty=true;
 }
 fn run_menu(host: &dyn ClientHost, action: u8) {
-    let (menu, current) = {
+    let (menu, current, archive) = {
         let mut st = lock(&STATE);
-        (st.menu.take(), st.current.clone())
+        (st.menu.take(), st.current.clone(),st.world_key.clone())
     };
     let Some(menu) = menu else {
         return;
@@ -4003,13 +3927,13 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
         }
         2 => {
             // 传送到对应维度（主世界 ↔ 下界 1:8 换算后的位置）。
-            if let Some((dx, dz)) = destination(menu.world, &menu.dim) {
+            if let Some((dx, dz)) = destination(menu.world, &menu.dim, &archive) {
                 let target = other_dimension(&menu.dim);
                 // 0.15.0：跨维度坐标换算是另一维的位置，Y 一定要到对面重新找落脚点，
                 // 不能拿这一维的 Y 或标点原维度的 Y 直接用（否则会半空摔死/卡进方块）。
                 teleport([dx, menu.tp_y, dz], target, &current, false);
             } else {
-                say("末地没有对应的维度");
+                say("该维度没有有效的对应坐标");
             }
         }
         4 => {
@@ -4104,16 +4028,18 @@ static LANDING: Mutex<Option<Landing>> = Mutex::new(None);
 /// `known_y` 为 false 时（地图点到了没加载的区块、或跨维度换算的坐标），
 /// 用临时高度先传，记一笔 `LANDING`，等目标区块加载出高度图再落到地面，免得在半空摔死。
 fn teleport(world: [i32; 3], dim: &str, current: &str, known_y: bool) {
+    if !wc::valid_block(world[0])||!wc::valid_block(world[2])||mod_api::Identifier::parse(dim).is_err(){say("目标坐标或维度无效，未传送");return}
     let y = if known_y { world[1] } else { PROVISIONAL_TP_Y };
     let line = if dim == current || current.is_empty() {
-        format!("/tp @s {}.5 {} {}.5", world[0], y, world[2])
+        format!("/tp @s {} {} {}", wc::block_center(world[0]), y, wc::block_center(world[2]))
     } else {
         format!(
-            "/execute in {} run tp @s {}.5 {} {}.5",
-            dim, world[0], y, world[2]
+            "/execute in {} run tp @s {} {} {}",
+            dim, wc::block_center(world[0]), y, wc::block_center(world[2])
         )
     };
     queue_teleport(line);
+    *lock(&LANDING)=None;
     if !known_y {
         *lock(&LANDING) = Some(Landing {
             x: world[0],
@@ -4157,7 +4083,7 @@ pub(crate) fn poll_landing(host: &mut dyn ClientHost) {
     }
     let near = camera.position[1].floor() as i32;
     if let Some(y) = standing_y(host, &land.dim, land.x, land.z, near) {
-        let line = format!("/tp @s {}.5 {} {}.5", land.x, y, land.z);
+        let line = format!("/tp @s {} {} {}", wc::block_center(land.x), y, wc::block_center(land.z));
         let _ = host.send_chat(&line);
         return;
     }
@@ -4194,6 +4120,7 @@ pub(crate) fn mouse_pressed(
     {
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
+            layout_dialog(dialog,screen);
             let swatches = swatch_rects(dialog_rect(screen));
             for (index, swatch) in swatches.iter().enumerate() {
                 if hit(*swatch, point) {
@@ -4203,33 +4130,12 @@ pub(crate) fn mouse_pressed(
                 }
             }
             let outcome = dialog.widgets.mouse_pressed(host, point, button, event.modifiers);
-            match outcome {
-                // 0.16.0：原版图标按钮被点中——换选中项，并把 ✓ 移到对应按钮标签上。
-                Outcome::Pressed(id) if dialog.icon_buttons.iter().any(|bid| *bid == id) => {
-                    if let Some(index) = dialog.icon_buttons.iter().position(|bid| *bid == id) {
-                        dialog.icon = index as u8;
-                        for (i, bid) in dialog.icon_buttons.iter().enumerate() {
-                            if let Some(btn) = dialog.widgets.button_mut(*bid) {
-                                let name = waypoints::ICON_NAMES[i];
-                                btn.label = Text::literal(if i == index {
-                                    format!("✓ {}", name)
-                                } else {
-                                    name.to_string()
-                                });
-                            }
-                        }
-                    }
+            if let Outcome::Pressed(id)=outcome {
+                match dialog_button(dialog,id){
+                 DialogAction::Save=>{drop(st);commit_dialog(host);event.cancelled=true;return Flow::Cancel;}
+                 DialogAction::Cancel=>{dialog.widgets.set_focus(host,None);st.dialog=None;}
+                 DialogAction::Stay=>{}
                 }
-                Outcome::Pressed(id) if id == dialog.save => {
-                    drop(st);
-                    commit_dialog(host);
-                    event.cancelled = true;
-                    return Flow::Cancel;
-                }
-                Outcome::Pressed(id) if id == dialog.cancel => {
-                    st.dialog = None;
-                }
-                _ => {}
             }
             event.cancelled = true;
             return Flow::Cancel;
@@ -4593,21 +4499,16 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
         let mut st = lock(&STATE);
         if let Some(dialog) = st.dialog.as_mut() {
             if event.key == "key.keyboard.escape" {
-                st.dialog = None;
+                dialog.widgets.set_focus(host,None);st.dialog = None;
                 event.cancelled = true;
                 return Flow::Cancel;
             }
-            let outcome = dialog.widgets.key_pressed(host, event.key, event.modifiers);
-            match outcome {
-                Outcome::Submitted(_) => {
-                    drop(st);
-                    commit_dialog(host);
-                }
-                _ => {
-                    if outcome.handled() {
-                        event.cancelled = true;
-                    }
-                }
+            let outcome=dialog.widgets.key_pressed(host,event.key,event.modifiers);
+            let action=match outcome{Outcome::Submitted(_)=>DialogAction::Save,Outcome::Pressed(id)=>dialog_button(dialog,id),_=>DialogAction::Stay};
+            match action{
+             DialogAction::Save=>{drop(st);commit_dialog(host);}
+             DialogAction::Cancel=>{dialog.widgets.set_focus(host,None);st.dialog=None;}
+             DialogAction::Stay=>{}
             }
             event.cancelled = true;
             return Flow::Cancel;
@@ -5128,5 +5029,41 @@ mod archive_transaction_tests {
  #[test] fn disk_reads_are_not_new_observations_and_zero_probe_does_not_drop_pending(){
   let mut l=Level::new();let k=(1,0,0);let p=(1,1);insert_cell_inner(&mut l,k,p,c(0xff010101),false);assert!(l.dirty_cells.is_empty());
   insert_cell(&mut l,k,p,c(0xff020202));assert!(l.dirty_cells.contains(&p));insert_cell(&mut l,k,p,Cell::default());assert_eq!(l.cells[&p].color,0xff020202);assert!(l.dirty_cells.contains(&p));
+ }
+}
+
+#[cfg(test)]
+mod waypoint_editor_layout_tests{
+ use super::*;
+ #[test]fn dimension_buttons_convert_only_xz_and_manual_toggle_keeps_values(){
+  let screen=[320.,240.];let l=dialog_widget_rects(screen);let mut widgets=Widgets::new();
+  let field=widgets.add_text_field(TextField::new(l.name,28));
+  let coords=std::array::from_fn(|i|widgets.add_text_field(TextField::new(l.coords[i],18)));
+  for(i,v)in ["-123.456789","72.125","64.125"].into_iter().enumerate(){widgets.text_field_mut(coords[i]).unwrap().set_value(v);}
+  let dim_prev=widgets.add_button(Button::new(l.prev,Text::literal("<")));
+  let dim_next=widgets.add_button(Button::new(l.next,Text::literal(">")));
+  let auto_button=widgets.add_button(Button::new(l.auto,Text::literal("auto")));
+  let save=widgets.add_button(Button::new(l.save,Text::literal("save")));
+  let cancel=widgets.add_button(Button::new(l.cancel,Text::literal("cancel")));
+  let mut dialog=Dialog{widgets,field,coords,dim_prev,dim_next,auto_button,dim_choices:vec!["minecraft:overworld".into(),"minecraft:the_nether".into(),"custom:unknown".into()],auto:true,anchor:None,warning:String::new(),archive:"test_no_actual_archive".into(),screen,save,cancel,color:0,icon:0,icon_buttons:vec![],dim:"minecraft:overworld".into(),editing:None};
+  assert!(dialog_button(&mut dialog,dim_next)==DialogAction::Stay);
+  let p=coordinate_fields(&dialog);assert_eq!(dialog.dim,"minecraft:the_nether");
+  assert_eq!(p,["-15.432099","72.125","8.015625"]);
+  assert!(dialog_button(&mut dialog,dim_prev)==DialogAction::Stay);assert_eq!(coordinate_fields(&dialog),["-123.456789","72.125","64.125"]);
+  dialog_button(&mut dialog,auto_button);dialog_button(&mut dialog,dim_next);assert_eq!(coordinate_fields(&dialog),["-123.456789","72.125","64.125"]);
+  dialog_button(&mut dialog,auto_button);dialog_button(&mut dialog,dim_next);assert_eq!(dialog.dim,"custom:unknown");assert!(dialog.warning.contains("未知"));
+  assert_eq!(coordinate_fields(&dialog),["-123.456789","72.125","64.125"]);
+  assert!(dialog_button(&mut dialog,save)==DialogAction::Save);assert!(dialog_button(&mut dialog,cancel)==DialogAction::Cancel);
+ }
+ #[test]fn full_editor_controls_fit_phone_and_tablet(){
+  for screen in [[240.,180.],[320.,240.],[480.,270.],[1024.,768.]]{
+   let l=dialog_widget_rects(screen);let d=l.rect;
+   let mut controls=vec![l.name,l.prev,l.next,l.auto,l.save,l.cancel];
+   controls.extend(l.coords);controls.extend(swatch_rects(d));controls.extend(icon_button_rects(d));
+   for (i,r) in controls.iter().enumerate(){
+    assert!(r[0]>=d[0]&&r[1]>=d[1]&&r[0]+r[2]<=d[0]+d[2]+0.01&&r[1]+r[3]<=d[1]+d[3]+0.01&&r[2]>0.&&r[3]>0.,"{screen:?} {r:?}");
+    for b in &controls[..i]{assert!(r[0]+r[2]<=b[0]+0.01||b[0]+b[2]<=r[0]+0.01||r[1]+r[3]<=b[1]+0.01||b[1]+b[3]<=r[1]+0.01,"overlap {screen:?} {r:?} {b:?}");}
+   }
+  }
  }
 }

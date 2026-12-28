@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.22.0"
-description = "0.22.0：真实洞穴地面投影、地形明暗与地下光照，独立保存原地表和切片。"
+version = "0.23.0"
+description = "0.23.0：路点 XYZ 完整编辑、维度坐标比例换算与负数坐标传送修复。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "e5447ebd41c7a7f6a8c86d71467cc3af3d01c2e7e080df557705da7f5a5be9b3a60e64b1dba3a26988223471eab8badabe7187516fe1581931ffccb2d5db40b5"
+sha512 = "564c0ee80d4112dc6e0a1c52da5768addb3d449f68cf987a46d244b63d006ef059fe08680a3032a79b5e4cd02f798c9e09f505775e8db5c4a57351b56481d456"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
