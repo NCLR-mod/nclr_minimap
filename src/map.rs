@@ -155,7 +155,8 @@ const MENU_ITEMS: [&str; 5] = [
 const MENU_ACTIONS: [u8; 5] = [0, 1, 2, 3, 7];
 
 /// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、换图标、分享、删除。
-const MENU_ITEMS_WAYPOINT: [&str; 6] = [
+const MENU_ITEMS_WAYPOINT: [&str; 7] = [
+    "定位到标点（不传送）",
     "传送到这里",
     "传送到对应维度",
     "编辑标点",
@@ -163,7 +164,7 @@ const MENU_ITEMS_WAYPOINT: [&str; 6] = [
     "分享标点到聊天栏",
     "删除标点",
 ];
-const MENU_ACTIONS_WAYPOINT: [u8; 6] = [3, 2, 5, 6, 7, 4];
+const MENU_ACTIONS_WAYPOINT: [u8; 7] = [8, 3, 2, 5, 6, 7, 4];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -201,6 +202,7 @@ struct Marker {
 struct Level {
     cells: HashMap<(i32, i32), Cell>,
     dirty_tiles:HashSet<(i32,i32)>,
+    legacy_cells:HashSet<(i32,i32)>,
     disk_seen:HashSet<(i32,i32)>,
     /// 还没采的网格点，由近到远（一圈一圈往外排，不排序）。
     pending: Vec<(i32, i32)>,
@@ -229,7 +231,7 @@ impl Level {
     fn new() -> Self {
         Self {
             cells: HashMap::new(),
-            dirty_tiles:HashSet::new(),disk_seen:HashSet::new(),
+            dirty_tiles:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
             cursor: 0,
             built_cx: 0.0,
@@ -497,6 +499,24 @@ static MAP_RGB: LazyLock<Mutex<HashMap<BlockState, u32>>> =
 
 /// 路点面板里每一行现在占的矩形（画完写、点时读）。
 static PANEL_ROWS: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
+struct PanelUi{widgets:Widgets,field:WidgetId,rect:[f32;4],scroll:usize,total:usize,shown:usize,last:String}
+static PANEL_UI:Mutex<Option<PanelUi>>=Mutex::new(None);
+fn panel_rect(screen:[f32;2])->[f32;4]{
+ let width=208.0_f32.min(screen[0]*0.42);
+ let [_,my,_,mh]=map_rect(screen);
+ [(screen[0]-width-8.).max(6.),my+8.,width,(mh-16.).max(80.)]
+}
+fn panel_field_rect(screen:[f32;2])->[f32;4]{let[x,y,w,_]=panel_rect(screen);[x+6.,y+20.,(w-12.).max(8.),20.]}
+fn panel_nav_rects(screen:[f32;2])->[[f32;4];2]{let[x,y,w,h]=panel_rect(screen);[[x+6.,y+h-23.,38.,18.],[x+w-44.,y+h-23.,38.,18.]]}
+fn panel_blur(host:&dyn ClientHost){if let Some(ui)=lock(&PANEL_UI).as_mut(){ui.widgets.set_focus(host,None);}}
+fn panel_reset(host:&dyn ClientHost){panel_blur(host);*lock(&PANEL_UI)=None;}
+fn panel_move(ui:&mut PanelUi,delta:i32){ui.scroll=(ui.scroll as i64+i64::from(delta)).clamp(0,ui.total.saturating_sub(ui.shown)as i64)as usize;}
+fn waypoint_matches(p:&waypoints::Waypoint,query:&str)->bool{
+ let q=query.trim().to_lowercase();if q.is_empty(){return true}
+ p.name.to_lowercase().contains(&q)||p.dim.to_lowercase().contains(&q)||dimension_name(&p.dim).contains(&q)
+ ||format!("{} {} {}",p.pos[0].floor()as i32,p.pos[1].floor()as i32,p.pos[2].floor()as i32).contains(&q)
+}
+
 /// 路点面板里每行右侧那个删除按钮的矩形（0.8.0：触屏没有 Delete 键，必须有个按钮）。
 static PANEL_DEL: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
 /// 地图上每颗路点徽标的矩形（点它选中）。
@@ -551,6 +571,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
         return;
     }
     ensure_world(host);
+    panel_reset(host);
     let camera = host.camera();
     let mut st = lock(&STATE);
     st.frames = 0;
@@ -598,6 +619,7 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
             flush_tiles(host,&key,4);
             save_cache_to(host, &key);
         }
+        panel_reset(host);
         host.mod_screen_close(MAP_SCREEN);
         let mut st = lock(&STATE);
         st.frames = 0;
@@ -1520,12 +1542,13 @@ fn load_cache(host: &dyn ClientHost, world_key: &str) {
                 let mut level = Level::new();
                 level.cells = cells;
                 level.dirty_tiles.extend(level.cells.keys().map(|&k|tile_of(k)));
+                level.legacy_cells.extend(level.cells.keys().copied());
                 level.built_cols = -1;
                 level.built_rows = -1;
                 recompute_shading(&mut level, key);
                 if let Some(old)=cache.levels.get_mut(&key){
                     for (k,c) in level.cells {old.cells.entry(k).or_insert(c);}
-                    old.dirty_tiles.extend(level.dirty_tiles);
+                    old.dirty_tiles.extend(level.dirty_tiles);old.legacy_cells.extend(level.legacy_cells);
                     recompute_shading(old,key);
                 }else{cache.levels.insert(key,level);}
             }
@@ -1689,6 +1712,7 @@ pub(crate) fn ensure_world(host: &dyn ClientHost) {
         st.dirty = false;
         st.world_key = key.clone();
     }
+    panel_reset(host);
     load_cache(host, &key);
 }
 
@@ -1946,16 +1970,13 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let q = quantum(step);
     let layer_key=layer_key(q,st.layer_mode,st.layer_y);
 
-    // Lazily restore explored regions from disk, including inactive dimensions.
-    if can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
-        let world_key=st.world_key.clone();
-        let frame=st.frames;
-        restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,1);
-        // Alternate archive resolution stays compatible with any zoom ratio.
-        if frame%3==0 {
-            let alternate=if q<=2{1}else if q<=8{4}else{16};
-            if alternate!=q{restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),(alternate,layer_key.1,layer_key.2),cx,cz,step,cols,rows,frame,1);}
-        }
+    // Lazily restore at most one region per render frame. Dragging should
+    // reuse the previous batch instead of starting disk IO while moving.
+    if !st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
+        let world_key=st.world_key.clone();let frame=st.frames;
+        let alternate=if q<=2{1}else if q<=8{4}else{16};
+        let read_key=if frame%3==0&&alternate!=q{(alternate,layer_key.1,layer_key.2)}else{layer_key};
+        restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),read_key,cx,cz,step,cols,rows,frame,1);
     }
     // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
     let frame = st.frames;
@@ -2048,10 +2069,10 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             ..
         } = &mut *st;
         let cache = caches.get(&view_dim).unwrap();
-        let level = cache.levels.get(&layer_key);
+        let level=cache.levels.get(&layer_key);
         let mut others:Vec<_>=cache.levels.keys().filter(|k|k.1==layer_key.1&&k.2==layer_key.2&&**k!=layer_key).copied().collect();
         others.sort_unstable_by_key(|v|v.0);
-        let count = level.map_or(0, |level| level.cells.len());
+        let count=level.map_or(0,|level|level.cells.len())+others.iter().filter_map(|k|cache.levels.get(k)).map(|l|l.cells.len()).sum::<usize>();
         let same_view = terrain.dim == view_dim && terrain.key == key;
         // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
         // 现成批次直接平移就够，一次拖动不再重排十几万格（这是 0.8.3 还在崩的原因）。
@@ -2468,8 +2489,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 12) 路点列表（默认收起，W 或按钮打开）。
     let rows = if lock(&STATE).list_open {
-        draw_panel(draw, screen, &points, selected.as_deref(), camera.position)
+        draw_panel(draw,host,screen,&waypoints::in_dim(""),selected.as_deref(),camera.position,&camera.dimension,mouse)
     } else {
+        lock(&PANEL_DEL).clear();
         Vec::new()
     };
     *lock(&PANEL_ROWS) = rows;
@@ -2861,6 +2883,7 @@ fn insert_cell(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Ce
     if cell.color!=0&&level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light){
         level.dirty_tiles.insert(tile_of(key));
     }
+    level.legacy_cells.remove(&key);
     level.cells.insert(key, cell);
     for neighbour in [(key.0, key.1 + 1), (key.0 + 1, key.1)] {
         let Some(other) = level.cells.get(&neighbour) else {
@@ -3077,26 +3100,43 @@ fn draw_bar(
 
 fn draw_panel(
     draw: &mut dyn DrawContext,
+    host:&dyn ClientHost,
     screen: [f32; 2],
     points: &[waypoints::Waypoint],
     selected: Option<&str>,
     eye: [f64; 3],
+    current_dim:&str,
+    mouse:[f32;2],
 ) -> Vec<(String, [f32; 4])> {
-    let width = 208.0_f32.min(screen[0] * 0.42);
-    let [_, my, _, mh] = map_rect(screen);
-    // 0.16.0：右侧按钮已经全部搬到左边，标点面板直接贴右边缘。
-    let px = (screen[0] - width - 8.0).max(6.0);
-    let py = my + 8.0;
-    let ph = (mh - 16.0).max(80.0);
+    let [px,py,width,ph]=panel_rect(screen);
+    let rect=panel_field_rect(screen);
+    let mut state=lock(&PANEL_UI);
+    if state.as_ref().is_none_or(|ui|ui.rect!=rect){
+        let old=state.take();let last=old.as_ref().map(|ui|ui.last.clone()).unwrap_or_default();
+        if let Some(mut old)=old{old.widgets.set_focus(host,None);}
+        let mut widgets=Widgets::new();let field=widgets.add_text_field(TextField::new(rect,40));
+        if let Some(f)=widgets.text_field_mut(field){f.set_value(&last);f.message="搜索标点".into();}
+        *state=Some(PanelUi{widgets,field,rect,scroll:0,total:0,shown:0,last});
+    }
+    let ui=state.as_mut().unwrap();
+    let query=ui.widgets.text_field(ui.field).map(|f|f.value().to_string()).unwrap_or_default();
+    if query!=ui.last{ui.last=query.clone();ui.scroll=0;}
+    if let Some(f)=ui.widgets.text_field_mut(ui.field){f.suggestion=query.is_empty().then(||"搜索名称 / 维度 / 坐标".into());}
+    let mut filtered:Vec<_>=points.iter().filter(|p|waypoint_matches(p,&query)).collect();
+    filtered.sort_by(|a,b|(a.dim!=current_dim,a.name.to_lowercase()).cmp(&(b.dim!=current_dim,b.name.to_lowercase())));
+    ui.total=filtered.len();
+    ui.shown=((ph-72.)/ROW_H).floor().max(1.)as usize;
+    ui.scroll=ui.scroll.min(ui.total.saturating_sub(ui.shown));
     draw.fill([px, py, width, ph], PANEL_BG);
     draw.fill([px, py, width, 1.0], PANEL_LINE);
     draw.text("标点", [px + 10.0, py + 6.0], TEXT, true);
-    draw.text("点标点可传送", [px + width - 82.0, py + 6.0], TEXT_DIM, false);
+    draw.text(&format!("{}/{}",ui.total,points.len()), [px+width-55.,py+6.],TEXT_DIM,false);
+    let _=ui.widgets.draw(draw,host,mouse);
     let mut rows = Vec::new();
     let mut dels = Vec::new();
-    let mut y = py + 26.0;
-    for point in points {
-        if y + ROW_H > py + ph - 8.0 {
+    let mut y=py+44.;
+    for point in filtered.into_iter().skip(ui.scroll).take(ui.shown) {
+        if y + ROW_H > py + ph - 26.0 {
             break;
         }
         if selected == Some(point.name.as_str()) {
@@ -3123,7 +3163,7 @@ fn draw_panel(
         let dx = point.pos[0] - eye[0];
         let dz = point.pos[2] - eye[2];
         let dist = (dx * dx + dz * dz).sqrt().round() as i64;
-        let dist_text = format!("{} 格", dist);
+        let dist_text=if point.dim.is_empty()||point.dim==current_dim{format!("{} 格",dist)}else{dimension_name(&point.dim).to_string()};
         let dist_w = draw.text_width(&dist_text);
         let dist_x = (px + width - 34.0 - dist_w).max(px + 22.0 + draw.text_width(&name) + 4.0);
         draw.text(&dist_text, [dist_x, y + 1.0], GOLD, true);
@@ -3136,9 +3176,10 @@ fn draw_panel(
         ));
         y += ROW_H;
     }
-    if rows.is_empty() {
-        draw.text("轻点地图建标点", [px + 10.0, py + 30.0], TEXT_DIM, false);
-    }
+    if rows.is_empty(){draw.text(if query.is_empty(){"轻点地图建标点"}else{"未找到匹配标点"},[px+10.,py+48.],TEXT_DIM,false);}
+    let nav=panel_nav_rects(screen);
+    let _=draw.widget_button(nav[0],&Text::literal("上一页"),ui.scroll>0,hit(nav[0],mouse));
+    let _=draw.widget_button(nav[1],&Text::literal("下一页"),ui.scroll+ui.shown<ui.total,hit(nav[1],mouse));
     *lock(&PANEL_DEL) = dels;
     rows
 }
@@ -3860,6 +3901,18 @@ fn layer_is_solid(dim: &str, x: i32, z: i32) -> bool {
         .map_or(true, |cell| cell.color != 0)
 }
 
+fn center_waypoint(name:&str){
+ let Some(point)=waypoints::find(name)else{return};let mut st=lock(&STATE);
+ let dim=if point.dim.is_empty(){st.current.clone()}else{point.dim.clone()};
+ if !st.dims.contains(&dim){st.dims.push(dim.clone());}
+ let dims=all_tab_dims(&st);
+ if let Some(index)=dims.iter().position(|v|v==&dim){
+  st.tab=index.min(u8::MAX as usize)as u8;st.tab_page=index.saturating_sub(3).min(dims.len().saturating_sub(4));
+ }
+ let cache=st.caches.entry(dim).or_insert_with(DimCache::new);
+ cache.center_x=point.pos[0];cache.center_z=point.pos[2];cache.follow=false;cache.seeded=true;
+ st.terrain=Terrain::new();st.selected=Some(name.to_string());st.dirty=true;
+}
 fn run_menu(host: &dyn ClientHost, action: u8) {
     let (menu, current) = {
         let mut st = lock(&STATE);
@@ -3869,6 +3922,7 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
         return;
     };
     match action {
+        8=>{if let Some(name)=menu.waypoint{center_waypoint(&name);say("已定位标点（未传送）");}},
         0 => {
             lock(&STATE).info = Some(Info {
                 pos: menu.world,
@@ -4139,9 +4193,22 @@ pub(crate) fn mouse_pressed(
         return Flow::Cancel;
     }
 
+    if lock(&STATE).list_open {
+        if let Some(ui)=lock(&PANEL_UI).as_mut(){
+            if hit(ui.rect,point) {
+                let result=ui.widgets.mouse_pressed(host,point,button,event.modifiers);
+                if result.handled(){event.cancelled=true;return Flow::Cancel;}
+            }else{ui.widgets.set_focus(host,None);}
+            let nav=panel_nav_rects(screen);
+            if button==0&&hit(nav[0],point){panel_move(ui,-(ui.shown.max(1)as i32));event.cancelled=true;return Flow::Cancel;}
+            if button==0&&hit(nav[1],point){panel_move(ui,ui.shown.max(1)as i32);event.cancelled=true;return Flow::Cancel;}
+        }
+    }
     // 右键：直接在这个位置开菜单。
     if button == 1 {
-        open_menu(host, point);
+        let row=lock(&PANEL_ROWS).iter().find(|(_,r)|hit(*r,point)).map(|(n,_)|n.clone());
+        if let Some(name)=row{open_waypoint_menu(host,&name,point);}
+        else if !(lock(&STATE).list_open&&hit(panel_rect(screen),point)){open_menu(host,point);}
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -4159,7 +4226,7 @@ pub(crate) fn mouse_pressed(
     if hit(side[1], point) {
         let mut st = lock(&STATE);
         st.list_open = !st.list_open;
-        drop(st);
+        let closed=!st.list_open;drop(st);if closed{panel_blur(host);}
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -4313,6 +4380,7 @@ pub(crate) fn mouse_pressed(
         return Flow::Cancel;
     }
 
+    if lock(&STATE).list_open&&hit(panel_rect(screen),point){event.cancelled=true;return Flow::Cancel;}
     if hit(map_rect(screen), point) {
         // 0.3.0 在这里的一个表达式里连续 lock 了两次 STATE；wasm 的 Mutex
         // 不可重入，点任意地图坐标都会直接 panic 并停掉整个模组。
@@ -4412,6 +4480,10 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if lock(&STATE).dialog.is_some() {
         return Flow::Continue;
     }
+    if lock(&STATE).list_open&&hit(panel_rect([event.screen.rect[2],event.screen.rect[3]]),event.screen.mouse){
+        if let Some(ui)=lock(&PANEL_UI).as_mut(){panel_move(ui,-(event.scroll[1].signum()as i32));}
+        event.cancelled=true;return Flow::Cancel;
+    }
     // 0.12.0：滚轮自由缩放（以鼠标位置为锚点；跟随玩家时以玩家为中心）。
     let amount = (event.scroll[1] as f64).clamp(-5.0, 5.0);
     if amount.abs() > 1e-6 {
@@ -4464,6 +4536,15 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
             return Flow::Cancel;
         }
     }
+    if lock(&STATE).list_open {
+        if let Some(ui)=lock(&PANEL_UI).as_mut(){
+            if ui.widgets.focused().is_some(){
+                if event.key=="key.keyboard.escape"||event.key=="key.keyboard.enter"{ui.widgets.set_focus(host,None);}
+                else{let _=ui.widgets.key_pressed(host,event.key,event.modifiers);}
+                event.cancelled=true;return Flow::Cancel;
+            }
+        }
+    }
     let screen = *lock(&LAST_SCREEN);
     let mut handled = true;
     {
@@ -4490,7 +4571,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 event.cancelled = true;
                 return Flow::Cancel;
             }
-            "key.keyboard.l" => st.list_open = !st.list_open,
+            "key.keyboard.l" => {st.list_open=!st.list_open;if !st.list_open{panel_blur(host);}},
             "key.keyboard.h" => {
                 st.show_waypoints = !st.show_waypoints;
                 let text = if st.show_waypoints {
@@ -4578,10 +4659,9 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
         return Flow::Continue;
     }
     let mut st = lock(&STATE);
-    let Some(dialog) = st.dialog.as_mut() else {
-        return Flow::Continue;
-    };
-    let outcome = dialog.widgets.char_typed(host, event.c);
+    let outcome=if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
+    else if st.list_open{drop(st);if let Some(ui)=lock(&PANEL_UI).as_mut(){ui.widgets.char_typed(host,event.c)}else{return Flow::Continue}}
+    else{return Flow::Continue};
     if outcome.handled() {
         event.cancelled = true;
         Flow::Cancel
@@ -4655,6 +4735,9 @@ fn tile_decode(bytes:&[u8],tile:(i32,i32))->Option<HashMap<(i32,i32),Cell>>{
 fn read_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->HashMap<(i32,i32),Cell>{
  ConfigPath::new(&tile_name(world,dim,key,tile)).ok().and_then(|p|host.data_files().read(&p).ok()).and_then(|b|tile_decode(&b,tile)).unwrap_or_default()
 }
+fn merge_tile_cell(cells:&mut HashMap<(i32,i32),Cell>,k:(i32,i32),cell:Cell,legacy:bool){
+ if legacy{cells.entry(k).or_insert(cell);}else{cells.insert(k,cell);}
+}
 fn write_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i32),level:&Level)->bool{
  let Ok(path)=ConfigPath::new(&tile_name(world,dim,key,tile))else{return false};
  // Merge existing disk pixels, never discard an explored portion just
@@ -4662,7 +4745,9 @@ fn write_tile(host:&dyn ClientHost,world:&str,dim:&str,key:LevelKey,tile:(i32,i3
  let mut merged=read_tile(host,world,dim,key,tile);
  for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
   let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
-  if let Some(c)=level.cells.get(&k).filter(|c|c.color!=0){merged.insert(k,*c);}
+  if let Some(c)=level.cells.get(&k).filter(|c|c.color!=0){
+      merge_tile_cell(&mut merged,k,*c,level.legacy_cells.contains(&k));
+  }
  }}
  host.data_files().write(&path,&tile_encode(&merged,tile)).is_ok()
 }
@@ -4674,7 +4759,7 @@ fn flush_tiles(host:&dyn ClientHost,world:&str,max:usize){
   while let Some(tile)=level.dirty_tiles.iter().next().copied(){
    if done>=max||(done>0&&host.millis().saturating_sub(start)>=8){return}
    if !write_tile(host,world,dim,key,tile,level){return}
-   level.dirty_tiles.remove(&tile);done+=1;
+   level.dirty_tiles.remove(&tile);for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{level.legacy_cells.remove(&(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z));}}done+=1;
   }
  }}
 }
@@ -4690,6 +4775,7 @@ fn trim_tiles(level:&mut Level,gx:i32,gz:i32){
  for(t,n)in candidates{if keep<=MAX_CELLS_PER_LEVEL*3/4{break}remove.insert(t);keep=keep.saturating_sub(n);}
  if remove.is_empty(){return}
  level.cells.retain(|&k,_|!remove.contains(&tile_of(k)));
+ level.legacy_cells.retain(|&k|!remove.contains(&tile_of(k)));
  level.disk_seen.retain(|t|!remove.contains(t));level.pending.clear();level.cursor=0;level.built_cols=-1;
 }
 #[allow(clippy::too_many_arguments)]
@@ -4712,7 +4798,7 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
   level.disk_seen.insert(tile);
   let data=read_tile(host,world,dim,key,tile);let dirty=level.dirty_tiles.contains(&tile);
   if data.is_empty(){continue}
-  for(k,c)in data{if !level.cells.contains_key(&k){insert_cell(level,key,k,c);}}
+  for(k,c)in data{if !level.cells.contains_key(&k)||level.legacy_cells.contains(&k){insert_cell(level,key,k,c);}}
   if !dirty{level.dirty_tiles.remove(&tile);}
   level.built_cols=-1;
  }
@@ -4729,6 +4815,15 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let cave=roofed(&dim);let q=if frame%80==0{16}else if frame%20==0{4}else{1};let key=layer_key(q,if cave{1}else{0},snap_auto_y(pos[1]));let prior_q=cache.q;
  restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,1);
  let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);
+ // Small rotating sample refreshes block changes without invalidating the
+ // explored world. Only ask the host about already loaded chunks.
+ if q==1&&frame%20==4{
+    if let Some(level)=cache.levels.get_mut(&key){
+        let gx=grid(pos[0],1);let gz=grid(pos[2],1);let n=(frame/20) as i32;
+        let cells:Vec<_>=(0..16).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|level.cells.get(k).is_some_and(|c|c.color!=0)).collect();
+        if !cells.is_empty(){probe_host(level,host,&world,key,&cells,if cave{Some(pos[1].floor()as i32)}else{None});}
+    }
+ }
  cache.q=prior_q;
  st.dirty=true;
 }
@@ -4743,4 +4838,27 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let data=tile_encode(&cells,(-2,0));let decoded=tile_decode(&data,(-2,0)).unwrap();
  assert_eq!(decoded.len(),1);assert_eq!(decoded[&(-65,63)].color,0xff102030);assert_eq!(decoded[&(-65,63)].block_light,7);
  assert!(tile_decode(&data[..data.len()-1],(-2,0)).is_none());
+}
+
+#[test] fn legacy_tiles_never_replace_newer_disk_pixels(){
+ let k=(2,3);let mut saved=HashMap::new();let current=Cell{color:99,..Cell::default()};let old=Cell{color:1,..Cell::default()};
+ saved.insert(k,current);merge_tile_cell(&mut saved,k,old,true);assert_eq!(saved[&k].color,99);
+ merge_tile_cell(&mut saved,k,old,false);assert_eq!(saved[&k].color,1);
+ merge_tile_cell(&mut saved,(0,0),current,true);assert_eq!(saved[&(0,0)].color,99);
+}
+#[test] fn dirty_layers_and_regions_cannot_be_evicted_before_write(){
+ let mut l=Level::new();for tile in 0..48 {for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
+  l.cells.insert((tile*TILE_EDGE+x,z),Cell{color:1,..Cell::default()});
+ }}}
+ l.dirty_tiles.insert((47,0));trim_tiles(&mut l,0,0);
+ assert!(l.cells.contains_key(&(47*TILE_EDGE,0)));assert!(l.cells.contains_key(&(0,0)));
+ assert!(l.cells.len()<=MAX_CELLS_PER_LEVEL);
+ let mut c=DimCache::new();for i in 1..=(MAX_LEVELS+4){let mut l=Level::new();l.dirty_tiles.insert((1,2));c.levels.insert((i as i32,0,0),l);}
+ assert!(!can_open_layer(&c,(100,0,0)));assert!(can_open_layer(&c,(1,0,0)));
+}
+
+#[test]fn waypoint_search_supports_names_dimensions_and_positions(){
+ let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4};
+ for q in ["","home","HOME","主基地","主世界","overworld","-35","64 120"]{assert!(waypoint_matches(&p,q),"{q}");}
+ assert!(!waypoint_matches(&p,"不存在的标点"));
 }

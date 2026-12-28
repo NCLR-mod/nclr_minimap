@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.17.0"
-description = "0.17.0：标点按存档/服务器独立保存——每个世界只读写自己 config/nclr_minimap/waypoints_<世界键>.txt，修复标点跨存档串显示；升级后旧全局 waypoints.txt 会自动迁移到升级后打开的第一个存档并删除旧文件；保留 0.16.0 的世界地图缩放对齐、去标点光柱、左上统一原版按钮与图标按钮。"
+version = "0.18.0"
+description = "0.18.0：后台自动记录已探索地图，独立区域持久化与跨维度地图、原版式路点搜索翻页及定位；仅采集客户端收到的区块。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
