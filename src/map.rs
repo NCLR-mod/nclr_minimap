@@ -284,10 +284,28 @@ impl Level {
 type LevelKey = (i32, u8, i32);
 fn layer_key(q:i32,mode:u8,y:i32)->LevelKey{(q,mode,if mode==0{0}else{y})}
 
+/// Independent per-dimension display/recording settings. A remote map tab
+/// must never adopt the local player's height from a different dimension.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct CaveView { mode:u8, y:i32, auto:bool }
+impl CaveView {
+    fn for_dim(dim:&str)->Self {Self{mode:u8::from(roofed(dim)),y:64,auto:true}}
+    fn observe(&mut self,player_y:Option<f64>){
+        if self.mode!=0 && self.auto {
+            if let Some(y)=player_y.filter(|v|v.is_finite()){self.y=snap_auto_y(y);}
+        }
+    }
+    fn key(self,q:i32)->LevelKey{layer_key(q,self.mode,self.y)}
+    fn step(&mut self,delta:i32){
+        if self.mode!=0 {self.auto=false;self.y=self.y.saturating_add(delta).clamp(MIN_LAYER_Y,MAX_LAYER_Y);}
+    }
+}
+
 /// 一个维度的地图缓存：每个（采样间距, 层级）一份，缩放和换层都不用重新采。
 struct DimCache {
     /// 缓存层。
     levels: HashMap<LevelKey, Level>,
+    cave:CaveView,
     /// 当前视野用的采样间距（画和算坐标都按它）。
     q: i32,
     center_x: f64,
@@ -301,9 +319,11 @@ struct DimCache {
 }
 
 impl DimCache {
-    fn new() -> Self {
+    fn new() -> Self {Self::for_dim("")}
+    fn for_dim(dim:&str)->Self {
         Self {
             levels: HashMap::new(),
+            cave:CaveView::for_dim(dim),
             q: 1,
             center_x: 0.0,
             center_z: 0.0,
@@ -434,12 +454,6 @@ struct Maps {
     dialog: Option<Dialog>,
     info: Option<Info>,
     list_open: bool,
-    /// 看哪一层：0 = 地表，1 = Y 层切片（看地下矿洞用）。
-    layer_mode: u8,
-    /// Y 层切片看的是哪一层。
-    layer_y: i32,
-    /// 0.15.0：洞穴模式自动跟随玩家所在高度（按 8 格一档取整），像 Xaero 自动选洞穴层。
-    layer_auto: bool,
     /// 0.13.0：着色模式（0 标准 / 1 高度 / 2 群系 / 3 光照）。
     color_mode: u8,
     /// 0.13.0：史莱姆区块叠加层（主世界，拿到世界种子时可用）。
@@ -490,9 +504,6 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         dialog: None,
         info: None,
         list_open: false,
-        layer_mode: 0,
-        layer_y: 64,
-        layer_auto: true,
         lod_blocks: 256.0,
         lod_chunks: 1024,
         lod_age: 0,
@@ -595,7 +606,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     if let Some(camera) = camera {
         let dim = camera.dimension.clone();
         st.current = dim.clone();
-        let cache = st.caches.entry(dim).or_insert_with(DimCache::new);
+        let cache = st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
         // 0.8.5：拖到哪儿就看哪儿——重开地图也停在上次拖到的位置，
         // 只有从来没拖过（或者刚按过「回到玩家」）才回到玩家脚下。
         if cache.follow || !cache.seeded {
@@ -762,8 +773,11 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     if mobs && is_open(host) && ticks % 10 == 0 {
         scan_markers(host);
     }
-    if !is_open(host)&&cfg::cfg().map&&ticks%4==0{
-        background_map(host,ticks as u64);
+    if cfg::cfg().map&&ticks%4==0 {
+        // Keep recording the actual explored dimension while browsing an
+        // offline dimension; avoid duplicating the live render scan.
+        let live_map=is_open(host)&&host.camera().is_some_and(|c|view_dim_of(&lock(&STATE))==c.dimension);
+        if !live_map {background_map(host,ticks as u64);}
     }
 }
 
@@ -1022,7 +1036,7 @@ fn switch_tab(host: &dyn ClientHost, index: u8) {
     let live = host
         .camera()
         .is_some_and(|camera| camera.dimension == dim);
-    let cache = st.caches.entry(dim).or_insert_with(DimCache::new);
+    let cache = st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
     if live {
         if let Some(camera) = host.camera() {
             cache.center_x = camera.position[0];
@@ -1079,67 +1093,52 @@ fn pan_current(st: &mut Maps, dx: f32, dy: f32) {
 }
 
 fn snap_auto_y(y: f64) -> i32 {
-    let base = y.floor() as i32;
+    let base = (y.floor() as i32).clamp(MIN_LAYER_Y,MAX_LAYER_Y);
     ((base + 4).div_euclid(8) * 8).clamp(MIN_LAYER_Y, MAX_LAYER_Y)
 }
 
+fn view_cave(st:&Maps)->CaveView{
+    let dim=view_dim_of(st);
+    st.caches.get(&dim).map_or_else(||CaveView::for_dim(&dim),|c|c.cave)
+}
+fn view_cave_mut(st:&mut Maps)->&mut CaveView{
+    let dim=view_dim_of(st);
+    &mut st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim)).cave
+}
+fn local_y_for(host:&dyn ClientHost,dim:&str)->Option<f64>{
+    host.camera().filter(|c|c.dimension==dim).map(|c|c.position[1])
+}
 fn toggle_layer(host: &dyn ClientHost) {
-    let mut st = lock(&STATE);
-    if st.layer_mode == 0 {
-        st.layer_mode = 1;
-        // 0.15.0：进入洞穴模式默认自动跟随玩家所在高度（Xaero 自动选洞穴层的手感）。
-        st.layer_auto = true;
-        if let Some(camera) = host.camera() {
-            st.layer_y = snap_auto_y(camera.position[1]);
-        } else {
-            st.layer_y = st.layer_y.clamp(MIN_LAYER_Y, MAX_LAYER_Y);
-        }
-    } else {
-        st.layer_mode = 0;
-    }
-    let clock = st.frames;
-    let text = if st.layer_mode == 1 {
-        if st.layer_auto {
-            format!("洞穴模式 · 自动 Y {}", st.layer_y)
-        } else {
-            format!("洞穴模式 · Y {}", st.layer_y)
-        }
-    } else {
-        "返回地表模式".to_string()
-    };
-    st.notice = Some((text, clock));
+    let mut st=lock(&STATE);
+    let y=local_y_for(host,&view_dim_of(&st));
+    let cave=view_cave_mut(&mut st);
+    cave.mode=1-cave.mode;
+    cave.observe(y);
+    let text=if cave.mode==0{"返回地表模式".to_string()}
+        else if cave.auto{format!("洞穴模式 · 自动 Y {}",cave.y)}
+        else{format!("洞穴模式 · Y {}",cave.y)};
+    st.dirty=true;
+    st.notice=Some((text,st.frames));
 }
-
-fn step_layer(delta: i32) {
-    let mut st = lock(&STATE);
-    // 手动调层就关掉自动跟随，免得下一帧又被玩家高度拽回去。
-    st.layer_auto = false;
-    st.layer_y = (st.layer_y + delta).clamp(MIN_LAYER_Y, MAX_LAYER_Y);
-    let clock = st.frames;
-    st.notice = Some((format!("Y 层：{}（手动）", st.layer_y), clock));
+fn step_layer(delta:i32){
+    let mut st=lock(&STATE);
+    let cave=view_cave_mut(&mut st);
+    if cave.mode==0{return}
+    cave.step(delta);
+    let text=format!("Y 层：{}（手动）",cave.y);
+    st.dirty=true;
+    st.notice=Some((text,st.frames));
 }
-
-/// 0.15.0：切换洞穴模式「自动 Y」开关（按钮或 Y 键）。
-fn toggle_layer_auto(host: &dyn ClientHost) {
-    let mut st = lock(&STATE);
-    if st.layer_mode == 0 {
-        st.layer_mode = 1;
-        st.layer_auto = true;
-    } else {
-        st.layer_auto = !st.layer_auto;
-    }
-    if st.layer_auto {
-        if let Some(camera) = host.camera() {
-            st.layer_y = snap_auto_y(camera.position[1]);
-        }
-    }
-    let clock = st.frames;
-    let text = if st.layer_auto {
-        format!("洞穴层自动跟随：开（Y {}）", st.layer_y)
-    } else {
-        format!("洞穴层自动跟随：关（固定在 Y {}）", st.layer_y)
-    };
-    st.notice = Some((text, clock));
+fn toggle_layer_auto(host:&dyn ClientHost){
+    let mut st=lock(&STATE);
+    let y=local_y_for(host,&view_dim_of(&st));
+    let cave=view_cave_mut(&mut st);
+    if cave.mode==0 {cave.mode=1;cave.auto=true;}else{cave.auto=!cave.auto;}
+    cave.observe(y);
+    let text=if cave.auto{format!("洞穴层自动跟随：开（Y {}）",cave.y)}
+        else{format!("洞穴层自动跟随：关（固定在 Y {}）",cave.y)};
+    st.dirty=true;
+    st.notice=Some((text,st.frames));
 }
 
 fn draw_chunk_grid(draw: &mut dyn DrawContext, area: [f32; 4], cx: f64, cz: f64, scale: f64) {
@@ -1483,7 +1482,8 @@ fn recompute_shading(level: &mut Level, key: LevelKey) {
 fn state_file_name(world_key: &str) -> String {
     format!("mapstate_{:016x}.bin", fnv1a(world_key.as_bytes()))
 }
-const STATE_MAGIC: &[u8;8] = b"NCLRMAP3";
+const STATE_MAGIC_V3: &[u8;8] = b"NCLRMAP3";
+const STATE_MAGIC: &[u8;8] = b"NCLRMAP4";
 const MAX_ARCHIVE_DIMS: usize = 256;
 const MAX_ARCHIVE_LEVELS: usize = MAX_LEVELS + 4;
 const MAX_CHECKPOINT_CELLS: usize = 32_768;
@@ -1505,6 +1505,10 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
         put_string(&mut out,dim)?;
         for v in [cache.center_x,cache.center_z,cache.scale] {out.extend_from_slice(&v.to_le_bytes());}
         out.push(u8::from(cache.follow));
+        // V4 appends the dimension's selected cave layer to its view metadata;
+        // terrain regions and exact world key remain unchanged.
+        if cache.cave.mode>1 || !(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&cache.cave.y){return None}
+        out.push(cache.cave.mode);out.push(u8::from(cache.cave.auto));out.extend_from_slice(&cache.cave.y.to_le_bytes());
         let levels:Vec<_>=cache.levels.iter().filter(|(_,l)|!l.dirty_cells.is_empty()).collect();
         if levels.len()>MAX_ARCHIVE_LEVELS{return None}
         out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
@@ -1525,18 +1529,26 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
 
 fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,DimCache>> {
     let mut r=CacheReader::new(bytes);
-    if r.take(8)? != if legacy {CACHE_MAGIC} else {STATE_MAGIC} { return None; }
+    let signature=r.take(8)?;
+    let v4=!legacy&&signature==STATE_MAGIC;
+    if legacy {if signature!=CACHE_MAGIC{return None}}
+    else if !v4&&signature!=STATE_MAGIC_V3{return None}
     if !legacy && r.string()!=world { return None; }
     let dim_count=r.u32() as usize;
     if dim_count>MAX_ARCHIVE_DIMS{return None}
     let mut loaded=HashMap::new();let mut total=0usize;
     for _ in 0..dim_count {
         let dim=r.string();let center_x=r.f64();let center_z=r.f64();let scale=r.f64();let follow=r.u8();
+        let cave=if v4{
+            let mode=r.u8();let auto=r.u8();let y=r.i32();
+            if !r.ok||mode>1||auto>1||!(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&y){return None}
+            CaveView{mode,y,auto:auto==1}
+        }else{CaveView::for_dim(&dim)};
         let level_count=r.u32() as usize;
         // Never truncate the declared count: consuming fewer records would
         // cause the next dimension to be interpreted as terrain bytes.
         if dim.is_empty()||loaded.contains_key(&dim)||!center_x.is_finite()||!center_z.is_finite()||!scale.is_finite()||follow>1||level_count>MAX_ARCHIVE_LEVELS{return None}
-        let mut cache=DimCache::new();cache.center_x=center_x;cache.center_z=center_z;cache.scale=scale.clamp(MIN_SCALE,MAX_SCALE);cache.follow=follow==1;cache.seeded=true;
+        let mut cache=DimCache::for_dim(&dim);cache.cave=cave;cache.center_x=center_x;cache.center_z=center_z;cache.scale=scale.clamp(MIN_SCALE,MAX_SCALE);cache.follow=follow==1;cache.seeded=true;
         for _ in 0..level_count {
             let q=r.i32();let mode=r.u8();let layer_y=r.i32();let count=r.u32() as usize;
             let key=layer_key(q,mode,layer_y);
@@ -1867,7 +1879,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let view_dim = view_dim_of(&st);
     let live = view_dim == st.current;
     {
-        let cache = st.caches.entry(view_dim.clone()).or_insert_with(DimCache::new);
+        let cache = st.caches.entry(view_dim.clone()).or_insert_with(||DimCache::for_dim(&view_dim));
         // 0.8.0：拖过地图就停在拖动的位置（手指滑动看周围），没拖过才一直跟着玩家。
         if live && cache.follow {
             cache.center_x = cam[0];
@@ -1877,10 +1889,13 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
     // 0.8.5：视角是跟着玩家（follow）还是被手指拖住看别处。
     let following = live && st.caches.get(&view_dim).is_some_and(|cache| cache.follow);
-    // 0.15.0：洞穴模式自动跟随玩家所在高度（8 格一档取整）。
-    if st.layer_mode != 0 && st.layer_auto && live {
-        st.layer_y = snap_auto_y(cam[1]);
-    }
+    // Only use the live dimension's player height; an offline tab retains
+    // the last selected height even if another dimension is being explored.
+    let cave={
+        let cache=st.caches.get_mut(&view_dim).unwrap();
+        cache.cave.observe(live.then_some(cam[1]));
+        cache.cave
+    };
 
     // 格子粗细：一帧别超过 4.5 万个格子，小屏也至少 2 像素。
     let cell = ((rw * rh / MAX_CELLS).sqrt())
@@ -1899,7 +1914,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let rows = (rh / cell).ceil() as i32;
     // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
     let q = quantum(step);
-    let layer_key=layer_key(q,st.layer_mode,st.layer_y);
+    let layer_key=cave.key(q);
 
     trim_global(&mut st);
     let ram_available=cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
@@ -1927,7 +1942,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                 cam[0],
                 cam[1],
                 cam[2],
-                roofed(&view_dim),
+                roofed(&view_dim)&&cave.mode==0,
                 cx,
                 cz,
                 step,
@@ -1948,7 +1963,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
     //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
-    let backdrop = if st.layer_mode == 0 {
+    let backdrop = if cave.mode == 0 {
         0xB4_00_00_00
     } else {
         0xF2_0A_0C_10
@@ -1968,8 +1983,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         rw as i64,
         rh as i64,
         q as i64,
-        st.layer_mode as i64,
-        st.layer_y as i64,
+        cave.mode as i64,
+        layer_key.2 as i64,
         // 0.8.6：拖动中是半分辨率批次，跟静态批次分开缓存，松手后会重建全精度那份。
         if dragging { 1 } else { 0 },
         // 0.13.0：着色模式切换要重画地形。
@@ -2293,8 +2308,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
     if filled == 0 && remaining == 0 {
-        let hint = if st.layer_mode != 0 {
-            format!("Y {} 这一层全是空的（空气）——换一层看看", st.layer_y)
+        let hint = if cave.mode != 0 {
+            format!("Y {} 这一层全是空的（空气）——换一层看看", cave.y)
         } else {
             format!(
                 "{} 还没有地图记录——先在里面走动一次，再打开这张地图",
@@ -2309,9 +2324,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let clock = st.frames;
     let (tab_now, layer_mode, layer_y, layer_auto_now, grid_now, color_now, slime_now) = (
         st.tab,
-        st.layer_mode,
-        st.layer_y,
-        st.layer_auto,
+        cave.mode,
+        cave.y,
+        cave.auto,
         st.grid,
         st.color_mode,
         st.slime,
@@ -2374,7 +2389,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
     if cave_on {
         let y_text = if layer_auto_now {
-            format!("自动Y {}", layer_y)
+            format!("{}Y {}",if live{"自动"}else{"上次"}, layer_y)
         } else {
             format!("Y {}", layer_y)
         };
@@ -3616,7 +3631,7 @@ fn commit_dialog(host: &dyn ClientHost) {
 
 // 0.6.2：缩放（+/- 按钮、滚轮、键盘 -/=）整块去掉了，比例固定为 DEFAULT_SCALE。
 // Y 层切片（地表 / ±1 / ±10、键盘 Y / PageUp / PageDown / ↑ / ↓）也一起去掉，
-// 永远看地表层，`st.layer_mode` 恒为 0。
+// 现按各维度的 CaveView 处理切片和坐标。
 
 fn world_at(point: [f32; 2], dim: &str) -> [i32; 3] {
     let st = lock(&STATE);
@@ -3636,7 +3651,7 @@ fn surface_y(dim: &str, x: i32, z: i32) -> i32 {
     let st = lock(&STATE);
     if let Some(cache) = st.caches.get(dim) {
         let q = cache.q.max(1);
-        let key=layer_key(q,st.layer_mode,st.layer_y);
+        let key=cache.cave.key(q);
         let grid_key = (grid(x as f64, q), grid(z as f64, q));
         if let Some(cell) = cache.levels.get(&key).and_then(|level| level.cells.get(&grid_key)) {
             return cell.top;
@@ -3653,6 +3668,7 @@ fn surface_y(dim: &str, x: i32, z: i32) -> i32 {
 /// 「脚和头是空气、脚下有实心方块（避开岩浆/火）」的一格。
 /// 区块还没加载就返回 None——调用方会等传送过去、区块到了之后再修正落脚点。
 fn standing_y(host: &dyn ClientHost, dim: &str, x: i32, z: i32, near: i32) -> Option<i32> {
+    if host.camera()?.dimension!=dim{return None}
     if roofed(dim) {
         let player = host.local_player()?;
         let world = player.level(host)?;
@@ -3708,17 +3724,18 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
     let (dim, mode, layer_y) = {
         let st = lock(&STATE);
         let dim = view_dim_of(&st);
-        (dim, st.layer_mode, st.layer_y)
+        let cave=view_cave(&st);
+        (dim, cave.mode,cave.y)
     };
     let mut world = world_at(point, &dim);
     // 这一格的顶面高度（地表层和切片层都记着），传送和建标点都拿它当默认 Y。
     let top = surface_y(&dim, world[0], world[2]);
     let fallback = if top != 0 {
         top
-    } else if let Some(camera) = host.camera() {
-        camera.position[1].floor() as i32
+    } else if let Some(y)=local_y_for(host,&dim){
+        y.floor() as i32
     } else {
-        64
+        layer_y
     };
     let (mut tp_y, y_known);
     if mode != 0 {
@@ -3730,7 +3747,7 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         } else {
             tp_y = layer_y;
         }
-        y_known = true;
+        y_known = local_y_for(host,&dim).is_some() && can_stand_at(host,world[0],world[2],tp_y)==Some(true);
     } else {
         // 0.11.3：先用客户端当前区块算精确落脚点（不再用缓存网格那一列的高度顶着，
         // 差一两格落在悬崖/树顶外就会在空中摔死）；区块没加载就先不认这个 Y。
@@ -3739,7 +3756,7 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         y_known = exact.is_some();
         world[1] = tp_y;
     }
-    let biome = biome_at(host, world);
+    let biome = if local_y_for(host,&dim).is_some(){biome_at(host,world)}else{"—".to_string()};
     *lock(&MENU_HITS) = Vec::new();
     lock(&STATE).menu = Some(Menu {
         world,
@@ -3815,7 +3832,7 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
     } else {
         (world[1], false)
     };
-    let biome = biome_at(host, world);
+    let biome = if local_y_for(host,&dim).is_some(){biome_at(host,world)}else{"—".to_string()};
     *lock(&MENU_HITS) = Vec::new();
     lock(&STATE).menu = Some(Menu {
         world,
@@ -3834,7 +3851,7 @@ fn layer_is_solid(dim: &str, x: i32, z: i32) -> bool {
     let Some(cache) = st.caches.get(dim) else {
         return true;
     };
-    let key=layer_key(cache.q.max(1),st.layer_mode,st.layer_y);
+    let key=cache.cave.key(cache.q.max(1));
     let grid_key = (grid(x as f64, key.0), grid(z as f64, key.0));
     cache
         .levels
@@ -3851,7 +3868,7 @@ fn center_waypoint(name:&str){
  if let Some(index)=dims.iter().position(|v|v==&dim){
   st.tab=index.min(u8::MAX as usize)as u8;st.tab_page=index.saturating_sub(3).min(dims.len().saturating_sub(4));
  }
- let cache=st.caches.entry(dim).or_insert_with(DimCache::new);
+ let cache=st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
  cache.center_x=point.pos[0];cache.center_z=point.pos[2];cache.follow=false;cache.seeded=true;
  st.terrain=Terrain::new();st.selected=Some(name.to_string());st.dirty=true;
 }
@@ -4258,18 +4275,18 @@ pub(crate) fn mouse_pressed(
         event.cancelled = true;
         return Flow::Cancel;
     }
-    if hit(layer_minus_rect(), point) && lock(&STATE).layer_mode != 0 {
+    if hit(layer_minus_rect(), point) && view_cave(&lock(&STATE)).mode != 0 {
         step_layer(-8);
         event.cancelled = true;
         return Flow::Cancel;
     }
-    if hit(layer_plus_rect(), point) && lock(&STATE).layer_mode != 0 {
+    if hit(layer_plus_rect(), point) && view_cave(&lock(&STATE)).mode != 0 {
         step_layer(8);
         event.cancelled = true;
         return Flow::Cancel;
     }
     // 0.15.0：洞穴模式「自动」开关（自动跟随玩家高度选层）。
-    if hit(auto_layer_rect(), point) && lock(&STATE).layer_mode != 0 {
+    if hit(auto_layer_rect(), point) && view_cave(&lock(&STATE)).mode != 0 {
         toggle_layer_auto(host);
         event.cancelled = true;
         return Flow::Cancel;
@@ -4790,9 +4807,13 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  trim_global(&mut st);if cell_count(&st)>MAX_RAM_CELLS||dirty_pixels(&st.caches)>=BACKPRESSURE_CELLS{return}
  let world_key=st.world_key.clone();st.current=dim.clone();
  if !st.dims.contains(&dim){st.dims.push(dim.clone());}
- let cache=st.caches.entry(dim.clone()).or_insert_with(DimCache::new);
+ let cache=st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
  if !cache.seeded{cache.center_x=pos[0];cache.center_z=pos[2];cache.seeded=true;}
- let cave=roofed(&dim);let q=if frame%80==0{16}else if frame%20==0{4}else{1};let key=layer_key(q,if cave{1}else{0},snap_auto_y(pos[1]));let prior_q=cache.q;
+ cache.cave.observe(Some(pos[1]));
+ let q=if frame%80==0{16}else if frame%20==0{4}else{1};let key=cache.cave.key(q);let prior_q=cache.q;
+ // Same layer key as the fullscreen renderer. In particular a fixed layer
+ // remains fixed; moving in another dimension cannot relabel these samples.
+ let cave=roofed(&dim)&&cache.cave.mode==0;
  restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,1);
  let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);
  // Small rotating sample refreshes block changes without invalidating the
@@ -4859,7 +4880,7 @@ fn trim_global(st:&mut Maps){
  let mut candidates=Vec::new();
  for(dim,cache)in &st.caches{for(&key,level)in &cache.levels{
   if !level.dirty_tiles.is_empty(){continue}
-  let visible=dim==&view_dim&&key==layer_key(cache.q,st.layer_mode,st.layer_y);
+  let visible=dim==&view_dim&&key==cache.cave.key(cache.q);
   if !visible{candidates.push((dim==&view_dim||dim==&st.current,level.used,dim.clone(),key,level.cells.len()));}
  }}
  candidates.sort_unstable_by_key(|v|(v.0,v.1));
@@ -4907,6 +4928,39 @@ mod archive_transaction_tests {
   assert_eq!(dirty_pixels(&v),2);assert_eq!(v[D].center_x,42.);assert!(!l.cells.contains_key(&(10,10)));
   assert!(l.legacy_cells.contains(&(130,-2)));assert!(!l.legacy_cells.contains(&(-65,63)));
   assert!(decode_checkpoint(&bytes,B,false).is_none());assert!(decode_checkpoint(&bytes[..bytes.len()-1],A,false).is_none());
+ }
+ #[test] fn cave_view_preferences_are_per_dimension_and_automatic_only_in_live_world(){
+  let n="minecraft:the_nether";
+  let mut overworld=DimCache::for_dim(D);let mut nether=DimCache::for_dim(n);let end=DimCache::for_dim(E);
+  assert_eq!(overworld.cave.key(4),(4,0,0));assert_eq!(nether.cave.key(4),(4,1,64));assert_eq!(end.cave.mode,0);
+  nether.cave.observe(Some(31.0));assert_eq!(nether.cave.y,32);
+  nether.cave.observe(None);assert_eq!(nether.cave.y,32);
+  overworld.cave.mode=1;overworld.cave.observe(Some(-23.0));assert_eq!(overworld.cave.key(1),(1,1,-24));
+  overworld.cave.step(8);overworld.cave.observe(Some(140.0));assert_eq!(overworld.cave.key(1),(1,1,-16));
+  assert_eq!(nether.cave.key(4),(4,1,32));assert!(!overworld.cave.auto);
+  let mut caches=HashMap::new();caches.insert(D.into(),overworld);caches.insert(n.into(),nether);caches.insert(E.into(),end);
+  let b=encode_checkpoint(A,&caches).unwrap();
+  let decoded=decode_checkpoint(&b,A,false).unwrap();
+  assert_eq!(decoded[D].cave,caches[D].cave);assert_eq!(decoded[n].cave,caches[n].cave);assert_eq!(decoded[E].cave,caches[E].cave);
+  assert!(decode_checkpoint(&b,B,false).is_none());
+ }
+ #[test] fn v3_checkpoint_migrates_cave_defaults_without_losing_pending_pixels(){
+  let n="minecraft:the_nether";
+  let mut b=STATE_MAGIC_V3.to_vec();put_string(&mut b,A).unwrap();b.extend_from_slice(&2u32.to_le_bytes());
+  for dim in [D,n]{
+   put_string(&mut b,dim).unwrap();for v in [8.,16.,1.0_f64]{b.extend_from_slice(&v.to_le_bytes());}b.push(1);
+   b.extend_from_slice(&1u32.to_le_bytes());b.extend_from_slice(&1i32.to_le_bytes());b.push(0);b.extend_from_slice(&0i32.to_le_bytes());b.extend_from_slice(&1u32.to_le_bytes());
+   for v in [1u32,2,70,71,0xff123456,0xff112233]{b.extend_from_slice(&v.to_le_bytes())};b.extend_from_slice(&[15,5,0]);
+  }
+  let loaded=decode_checkpoint(&b,A,false).unwrap();assert_eq!(dirty_pixels(&loaded),2);
+  assert_eq!(loaded[D].cave,CaveView::for_dim(D));assert_eq!(loaded[n].cave,CaveView::for_dim(n));
+  let converted=encode_checkpoint(A,&loaded).unwrap();assert_eq!(&converted[..8],STATE_MAGIC);
+  let restored=decode_checkpoint(&converted,A,false).unwrap();assert_eq!(dirty_pixels(&restored),2);
+  assert_eq!(restored[n].levels[&(1,0,0)].cells[&(1,2)].color,0xff123456);
+  let mut one=HashMap::new();one.insert(n.to_string(),DimCache::for_dim(n));
+  let mut data=encode_checkpoint(A,&one).unwrap();
+  let offset=8+4+A.len()+4+4+n.len()+24+1;
+  data[offset]=2;assert!(decode_checkpoint(&data,A,false).is_none());
  }
  #[test] fn failed_checkpoint_and_failed_merge_preserve_all_prior_bytes_and_pending(){
   let f=Files::default();let k=(1,0,0);let tile=(0,0);let mut l=Level::new();let pt=(2,3);insert_cell(&mut l,k,pt,c(0xff010101));
