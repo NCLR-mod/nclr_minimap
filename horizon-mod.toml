@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.21.0"
-description = "0.21.0：各维度独立洞穴切片设置、自动高度与后台记录统一，兼容旧地图检查点。"
+version = "0.22.0"
+description = "0.22.0：真实洞穴地面投影、地形明暗与地下光照，独立保存原地表和切片。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

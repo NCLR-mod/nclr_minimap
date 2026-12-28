@@ -45,7 +45,7 @@ use std::sync::{LazyLock, Mutex};
 use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    BlockState, BlockStates, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap,
+    BlockState, BlockStates, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
     HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
@@ -101,6 +101,11 @@ const PROBE: i32 = 3;
 const CAVE_ABOVE: i32 = 3;
 /// 有天花板的维度：往下最多扫多少格。扫不到就留空（洞穴里本来就是黑的）。
 const CAVE_DEPTH: i32 = 12;
+/// Explicit floor projection, distinct from legacy surface and exact slices.
+const CAVE_FLOOR: u8 = 2;
+/// A bounded 16-block vertical window around the selected height. The
+/// client reads the entire batch of positions using one native call.
+const CAVE_FLOOR_SCAN: usize = 8;
 /// 洞穴带的高度挪了多少格才把"探空"的格子作废重探。
 const CAVE_SHIFT: i32 = 4;
 /// Y 层的可调范围（主世界 -64..320，下界 0..128，末地 0..256）。
@@ -280,7 +285,7 @@ impl Level {
     }
 }
 
-/// 缓存层的键：采样间距 + 看哪一层（0 = 地表，1 = Y 层切片）+ 层高。
+/// 缓存层的键：采样间距 + 看哪一层（0 地表，1 切片，2 洞穴地面投影）+ 层高。
 type LevelKey = (i32, u8, i32);
 fn layer_key(q:i32,mode:u8,y:i32)->LevelKey{(q,mode,if mode==0{0}else{y})}
 
@@ -289,7 +294,7 @@ fn layer_key(q:i32,mode:u8,y:i32)->LevelKey{(q,mode,if mode==0{0}else{y})}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct CaveView { mode:u8, y:i32, auto:bool }
 impl CaveView {
-    fn for_dim(dim:&str)->Self {Self{mode:u8::from(roofed(dim)),y:64,auto:true}}
+    fn for_dim(dim:&str)->Self {Self{mode:if roofed(dim){CAVE_FLOOR}else{0},y:64,auto:true}}
     fn observe(&mut self,player_y:Option<f64>){
         if self.mode!=0 && self.auto {
             if let Some(y)=player_y.filter(|v|v.is_finite()){self.y=snap_auto_y(y);}
@@ -1112,11 +1117,10 @@ fn toggle_layer(host: &dyn ClientHost) {
     let mut st=lock(&STATE);
     let y=local_y_for(host,&view_dim_of(&st));
     let cave=view_cave_mut(&mut st);
-    cave.mode=1-cave.mode;
+    cave.mode=match cave.mode{0=>CAVE_FLOOR,CAVE_FLOOR=>1,_=>0};
     cave.observe(y);
     let text=if cave.mode==0{"返回地表模式".to_string()}
-        else if cave.auto{format!("洞穴模式 · 自动 Y {}",cave.y)}
-        else{format!("洞穴模式 · Y {}",cave.y)};
+        else {format!("{} · {}Y {}", if cave.mode==CAVE_FLOOR{"洞穴地面"}else{"精确切片"},if cave.auto{"自动 "}else{""},cave.y)};
     st.dirty=true;
     st.notice=Some((text,st.frames));
 }
@@ -1133,7 +1137,7 @@ fn toggle_layer_auto(host:&dyn ClientHost){
     let mut st=lock(&STATE);
     let y=local_y_for(host,&view_dim_of(&st));
     let cave=view_cave_mut(&mut st);
-    if cave.mode==0 {cave.mode=1;cave.auto=true;}else{cave.auto=!cave.auto;}
+    if cave.mode==0 {cave.mode=CAVE_FLOOR;cave.auto=true;}else{cave.auto=!cave.auto;}
     cave.observe(y);
     let text=if cave.auto{format!("洞穴层自动跟随：开（Y {}）",cave.y)}
         else{format!("洞穴层自动跟随：关（固定在 Y {}）",cave.y)};
@@ -1483,7 +1487,8 @@ fn state_file_name(world_key: &str) -> String {
     format!("mapstate_{:016x}.bin", fnv1a(world_key.as_bytes()))
 }
 const STATE_MAGIC_V3: &[u8;8] = b"NCLRMAP3";
-const STATE_MAGIC: &[u8;8] = b"NCLRMAP4";
+const STATE_MAGIC_V4: &[u8;8] = b"NCLRMAP4";
+const STATE_MAGIC: &[u8;8] = b"NCLRMAP5";
 const MAX_ARCHIVE_DIMS: usize = 256;
 const MAX_ARCHIVE_LEVELS: usize = MAX_LEVELS + 4;
 const MAX_CHECKPOINT_CELLS: usize = 32_768;
@@ -1505,14 +1510,15 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
         put_string(&mut out,dim)?;
         for v in [cache.center_x,cache.center_z,cache.scale] {out.extend_from_slice(&v.to_le_bytes());}
         out.push(u8::from(cache.follow));
-        // V4 appends the dimension's selected cave layer to its view metadata;
-        // terrain regions and exact world key remain unchanged.
-        if cache.cave.mode>1 || !(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&cache.cave.y){return None}
+        // V5 preserves the V4 view layout and adds the separately keyed floor mode.
+        // Existing terrain regions and exact world key remain unchanged.
+        if cache.cave.mode>CAVE_FLOOR || !(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&cache.cave.y){return None}
         out.push(cache.cave.mode);out.push(u8::from(cache.cave.auto));out.extend_from_slice(&cache.cave.y.to_le_bytes());
         let levels:Vec<_>=cache.levels.iter().filter(|(_,l)|!l.dirty_cells.is_empty()).collect();
         if levels.len()>MAX_ARCHIVE_LEVELS{return None}
         out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
         for (&(q,mode,y),level) in levels {
+            if mode>CAVE_FLOOR{return None}
             out.extend_from_slice(&q.to_le_bytes());out.push(mode);out.extend_from_slice(&y.to_le_bytes());
             // Every dirty coordinate must have an actual colored sample. Do not
             // claim checkpoint success if any tracked coordinate is missing.
@@ -1530,18 +1536,20 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
 fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,DimCache>> {
     let mut r=CacheReader::new(bytes);
     let signature=r.take(8)?;
-    let v4=!legacy&&signature==STATE_MAGIC;
+    let v5=!legacy&&signature==STATE_MAGIC;
+    let v4=!legacy&&signature==STATE_MAGIC_V4;
+    let max_mode=if v5{CAVE_FLOOR}else{1};
     if legacy {if signature!=CACHE_MAGIC{return None}}
-    else if !v4&&signature!=STATE_MAGIC_V3{return None}
+    else if !v4&&!v5&&signature!=STATE_MAGIC_V3{return None}
     if !legacy && r.string()!=world { return None; }
     let dim_count=r.u32() as usize;
     if dim_count>MAX_ARCHIVE_DIMS{return None}
     let mut loaded=HashMap::new();let mut total=0usize;
     for _ in 0..dim_count {
         let dim=r.string();let center_x=r.f64();let center_z=r.f64();let scale=r.f64();let follow=r.u8();
-        let cave=if v4{
+        let cave=if v4||v5{
             let mode=r.u8();let auto=r.u8();let y=r.i32();
-            if !r.ok||mode>1||auto>1||!(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&y){return None}
+            if !r.ok||mode>max_mode||auto>1||!(MIN_LAYER_Y..=MAX_LAYER_Y).contains(&y){return None}
             CaveView{mode,y,auto:auto==1}
         }else{CaveView::for_dim(&dim)};
         let level_count=r.u32() as usize;
@@ -1552,7 +1560,7 @@ fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,
         for _ in 0..level_count {
             let q=r.i32();let mode=r.u8();let layer_y=r.i32();let count=r.u32() as usize;
             let key=layer_key(q,mode,layer_y);
-            if q<=0||q>4096||mode>1||cache.levels.contains_key(&key){return None}
+            if q<=0||q>4096||mode>max_mode||cache.levels.contains_key(&key){return None}
             total=total.checked_add(count)?;
             // Historical writer capped the whole file at 120,000 pixels. Current
             // writer caps the pending journal separately, not explored terrain.
@@ -2308,7 +2316,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
     if filled == 0 && remaining == 0 {
-        let hint = if cave.mode != 0 {
+        let hint = if cave.mode == CAVE_FLOOR {
+            format!("Y {} 附近暂无已记录的洞穴地面",cave.y)
+        } else if cave.mode != 0 {
             format!("Y {} 这一层全是空的（空气）——换一层看看", cave.y)
         } else {
             format!(
@@ -2373,8 +2383,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     if grid_now {
         draw.fill([gr[0] + 2.0, gr[1] + gr[3] - 3.0, gr[2] - 4.0, 2.0], 0xFF_55_DD_55);
     }
-    // 第二排：洞穴模式开关（按钮上直接写目标状态：未开显示「洞穴」，开了显示「地表」）。
-    let cave_label = if layer_mode == 0 { "洞穴" } else { "地表" };
+    // 地表 → 洞穴地面 → 原精确切片 → 地表；按钮显示下一个模式。
+    let cave_label = match layer_mode{0=>"洞穴",CAVE_FLOOR=>"切片",_=>"地表"};
     let _ = draw.widget_button(layer_toggle_rect(), &Text::literal(cave_label), true, layer_mode != 0);
     let cave_on = layer_mode != 0;
     let _ = draw.widget_button(layer_minus_rect(), &Text::literal("-"), cave_on, false);
@@ -2389,9 +2399,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
     if cave_on {
         let y_text = if layer_auto_now {
-            format!("{}Y {}",if live{"自动"}else{"上次"}, layer_y)
+            format!("{} · {}Y {}",if layer_mode==CAVE_FLOOR{"洞穴"}else{"切片"},if live{"自动"}else{"上次"}, layer_y)
         } else {
-            format!("Y {}", layer_y)
+            format!("{} · Y {}",if layer_mode==CAVE_FLOOR{"洞穴"}else{"切片"}, layer_y)
         };
         draw.text(&y_text, [242.0, 66.0], TEXT, true);
     }
@@ -2559,7 +2569,7 @@ fn scan(
     // 2) 区块没加载的网格点：每 RETRY_EVERY 帧再试一小批（玩家走近了区块才会来）。
     if frame % RETRY_EVERY == 0 {
         let retry: Vec<(i32, i32)> = match cache.levels.get(&key) {
-            Some(level) => level.missing.iter().take(RETRY_PER_ROUND).copied().collect(),
+            Some(level) => level.missing.iter().take(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND}).copied().collect(),
             None => Vec::new(),
         };
         if !retry.is_empty() {
@@ -2618,7 +2628,7 @@ fn scan(
                 if asked > 0 && host.millis().saturating_sub(start) >= SCAN_MS {
                     break;
                 }
-                let end = (asked + SCAN_CHUNK).min(ask.len());
+                let end = (asked + if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{SCAN_CHUNK}).min(ask.len());
                 probe_host(level, host, world, key, &ask[asked..end], band);
                 asked = end;
             }
@@ -2762,6 +2772,10 @@ fn probe_host(
         return;
     }
     let (q, mode, layer_y) = key;
+    if mode==CAVE_FLOOR {
+        for chunk in need.chunks(CAVE_FLOOR_SCAN) { probe_cave_floor(level,host,world,key,chunk); }
+        return;
+    }
     let columns: Vec<(i32, i32)> = need.iter().map(|(gx, gz)| (*gx * q, *gz * q)).collect();
     let Ok(columns) = host.client_surface_columns(&columns, Heightmap::WorldSurface) else {
         // 拿不到高度（没有世界）：当"没加载"处理，保证队列能往前走。
@@ -2820,6 +2834,82 @@ fn probe_host(
     }
 }
 
+/// Air is a real block identity, not the absence of a map colour. Glass,
+/// rails, plants and an unknown state must never create a fictional cavity.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CaveVoxel { Air, Block(u32) }
+fn is_air_name(name:&str)->bool{
+    matches!(name.split('[').next().unwrap_or(""),"minecraft:air"|"minecraft:cave_air"|"minecraft:void_air")
+}
+/// Top-to-bottom search for the first coloured floor below open air.
+/// A missing/unloaded state before that floor is not proof of an empty cave.
+fn projected_floor(start:i32, voxels:impl IntoIterator<Item=Option<CaveVoxel>>)->Result<Option<(u32,i32)>,()>{
+    let mut exposed=false;
+    for (i,voxel) in voxels.into_iter().enumerate(){
+        match voxel.ok_or(())?{
+            CaveVoxel::Air=>exposed=true,
+            CaveVoxel::Block(rgb)=>{
+                if exposed&&rgb!=0{return Ok(Some((rgb,start-i as i32)))}
+                exposed=false;
+            }
+        }
+    }
+    Ok(None)
+}
+/// Never sample outside the actual dimension's build height.
+fn cave_window(y:i32,min:i32,height:i32)->Option<(i32,i32)>{
+    if height<=0{return None}
+    let end=min.checked_add(height)?.checked_sub(1)?;
+    let start=y.saturating_add(CAVE_ABOVE).min(end);
+    let stop=y.saturating_sub(CAVE_DEPTH).max(min);
+    (start>=stop).then_some((start,stop))
+}
+fn mark_cave_missing(level:&mut Level,need:&[(i32,i32)]){
+    for &k in need{if level.missing.len()<MISSING_CAP{level.missing.insert(k);}}
+}
+/// A maximum of eight columns and sixteen Y values per native read, plus
+/// one actual underground biome and two light reads per discovered floor.
+fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:LevelKey,need:&[(i32,i32)]){
+    let (q,_,y)=key;
+    let Some((min,height))=world.height(host)else{mark_cave_missing(level,need);return};
+    let Some((start,stop))=cave_window(y,min,height)else{
+        // Selected Y band is outside this dimension, rather than an unknown chunk.
+        for &k in need{insert_cell(level,key,k,Cell{y,top:y,..Cell::default()});}
+        return;
+    };
+    let span=(start-stop+1) as usize;
+    let mut positions=Vec::with_capacity(need.len()*span);
+    for &(gx,gz) in need {
+        for yy in (stop..=start).rev(){positions.push([gx*q,yy,gz*q]);}
+    }
+    let Some(raw)=host.client_block_states(&positions)else{mark_cave_missing(level,need);return};
+    if raw.len()!=positions.len(){mark_cave_missing(level,need);return}
+    let states=host.block_states();
+    // Resolve each distinct id just once in this bounded batch.
+    let mut palette:HashMap<u32,Option<CaveVoxel>>=HashMap::new();
+    for (&k,ids) in need.iter().zip(raw.chunks_exact(span)){
+        let voxels=ids.iter().map(|id|id.and_then(|id|*palette.entry(id).or_insert_with(||{
+            let state=host.block_state_from_id(id)?;
+            let rgb=map_rgb(&states,state);
+            if rgb!=0{Some(CaveVoxel::Block(rgb))}
+            else {Some(if is_air_name(&host.block_state_string(state)?){CaveVoxel::Air}else{CaveVoxel::Block(0)})}
+        })));
+        let cell=match projected_floor(start,voxels){
+            Err(())=>{mark_cave_missing(level,&[k]);continue}
+            Ok(None)=>Cell{y,top:y,..Cell::default()},
+            Ok(Some((color,floor)))=>{
+                let top=floor+1;
+                let pos=[k.0*q,top,k.1*q];
+                let Some(sky)=world.brightness(host,LightLayer::Sky,pos)else{mark_cave_missing(level,&[k]);continue};
+                let Some(block)=world.brightness(host,LightLayer::Block,pos)else{mark_cave_missing(level,&[k]);continue};
+                let biome=world.client_biome(host,pos).map_or(0,|b|biome_color(&b));
+                Cell{y:floor,top,color,biome,sky_light:sky.clamp(0,15) as u8,block_light:block.clamp(0,15) as u8,..Cell::default()}
+            }
+        };
+        insert_cell(level,key,k,cell);
+    }
+}
+
 /// 写一格，顺手把明暗算好，并重算靠它吃饭的南、东两格。
 ///
 /// 明暗在写入时算一次就存进 `shaded`：画地形时每个格子只查一次表，
@@ -2859,11 +2949,11 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
 ///
 /// Y 层切片是"这一层有什么"而不是地形，高差没有意义，所以整层用一个固定亮度。
 fn shade_of(level: &Level, layer: LevelKey, key: (i32, i32), y: i32, top: i32) -> f32 {
-    if layer.1 != 0 {
+    if layer.1 == 1 {
         return 0.9;
     }
-    let north = level.cells.get(&(key.0, key.1 - 1)).map_or(top, |cell| cell.top);
-    let west = level.cells.get(&(key.0 - 1, key.1)).map_or(top, |cell| cell.top);
+    let north = level.cells.get(&(key.0, key.1 - 1)).filter(|c|c.color!=0).map_or(top, |cell| cell.top);
+    let west = level.cells.get(&(key.0 - 1, key.1)).filter(|c|c.color!=0).map_or(top, |cell| cell.top);
     let slope = (top - north) as f32 * 0.10 + (top - west) as f32 * 0.06;
     let base = 0.78 + ((y as u32).wrapping_mul(2_654_435_761) & 0xFF) as f32 / 255.0 * 0.12;
     (base + slope).clamp(0.45, 1.0)
@@ -3647,6 +3737,13 @@ fn world_at(point: [f32; 2], dim: &str) -> [i32; 3] {
 }
 
 /// 菜单里的坐标要给个头上有面的 Y：先取缓存里的顶面高度，没有就用 0（外面再兜底）。
+fn recorded_cave_floor(dim:&str,x:i32,z:i32)->Option<i32>{
+    let st=lock(&STATE);let cache=st.caches.get(dim)?;
+    let key=cache.cave.key(cache.q.max(1));
+    if key.1!=CAVE_FLOOR{return None}
+    let cell=cache.levels.get(&key)?.cells.get(&(grid(x as f64,key.0),grid(z as f64,key.0)))?;
+    (cell.color!=0).then_some(cell.top)
+}
 fn surface_y(dim: &str, x: i32, z: i32) -> i32 {
     let st = lock(&STATE);
     if let Some(cache) = st.caches.get(dim) {
@@ -3738,7 +3835,13 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         layer_y
     };
     let (mut tp_y, y_known);
-    if mode != 0 {
+    if mode==CAVE_FLOOR{
+        // Waypoints use the recorded floor's standing height, not a roof
+        // or a zero sentinel. An unknown or unsafe floor isn't confirmed.
+        tp_y=recorded_cave_floor(&dim,world[0],world[2]).unwrap_or(layer_y);
+        world[1]=tp_y;
+        y_known=local_y_for(host,&dim).is_some()&&can_stand_at(host,world[0],world[2],tp_y)==Some(true);
+    } else if mode != 0 {
         // Y 层切片：菜单上显示的就是你在看的那一层。
         world[1] = layer_y;
         // 传送时：点到空洞（矿洞）就落在这一层，点到实心就落到地表，别把人塞进石头里。
@@ -4821,7 +4924,7 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  if q==1&&frame%20==4{
     if let Some(level)=cache.levels.get_mut(&key){
         let gx=grid(pos[0],1);let gz=grid(pos[2],1);let n=(frame/20) as i32;
-        let cells:Vec<_>=(0..16).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|level.cells.get(k).is_some_and(|c|c.color!=0)).collect();
+        let cells:Vec<_>=(0..if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN as i32}else{16}).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|level.cells.get(k).is_some_and(|c|c.color!=0)).collect();
         if !cells.is_empty(){probe_host(level,host,&world,key,&cells,if cave{Some(pos[1].floor()as i32)}else{None});}
     }
  }
@@ -4932,12 +5035,12 @@ mod archive_transaction_tests {
  #[test] fn cave_view_preferences_are_per_dimension_and_automatic_only_in_live_world(){
   let n="minecraft:the_nether";
   let mut overworld=DimCache::for_dim(D);let mut nether=DimCache::for_dim(n);let end=DimCache::for_dim(E);
-  assert_eq!(overworld.cave.key(4),(4,0,0));assert_eq!(nether.cave.key(4),(4,1,64));assert_eq!(end.cave.mode,0);
+  assert_eq!(overworld.cave.key(4),(4,0,0));assert_eq!(nether.cave.key(4),(4,CAVE_FLOOR,64));assert_eq!(end.cave.mode,0);
   nether.cave.observe(Some(31.0));assert_eq!(nether.cave.y,32);
   nether.cave.observe(None);assert_eq!(nether.cave.y,32);
   overworld.cave.mode=1;overworld.cave.observe(Some(-23.0));assert_eq!(overworld.cave.key(1),(1,1,-24));
   overworld.cave.step(8);overworld.cave.observe(Some(140.0));assert_eq!(overworld.cave.key(1),(1,1,-16));
-  assert_eq!(nether.cave.key(4),(4,1,32));assert!(!overworld.cave.auto);
+  assert_eq!(nether.cave.key(4),(4,CAVE_FLOOR,32));assert!(!overworld.cave.auto);
   let mut caches=HashMap::new();caches.insert(D.into(),overworld);caches.insert(n.into(),nether);caches.insert(E.into(),end);
   let b=encode_checkpoint(A,&caches).unwrap();
   let decoded=decode_checkpoint(&b,A,false).unwrap();
@@ -4960,7 +5063,42 @@ mod archive_transaction_tests {
   let mut one=HashMap::new();one.insert(n.to_string(),DimCache::for_dim(n));
   let mut data=encode_checkpoint(A,&one).unwrap();
   let offset=8+4+A.len()+4+4+n.len()+24+1;
-  data[offset]=2;assert!(decode_checkpoint(&data,A,false).is_none());
+  data[offset]=3;assert!(decode_checkpoint(&data,A,false).is_none());
+ }
+ #[test] fn cave_projection_ignores_ceilings_and_uncoloured_non_air(){
+  use CaveVoxel::*;
+  assert_eq!(projected_floor(10,[Some(Block(1)),Some(Block(1)),Some(Air),Some(Air),Some(Block(42))]),Ok(Some((42,6))));
+  assert_eq!(projected_floor(10,[Some(Block(1)),Some(Block(2))]),Ok(None));
+  assert_eq!(projected_floor(10,[Some(Air),Some(Block(0)),Some(Block(42))]),Ok(None));
+  assert_eq!(projected_floor(10,[Some(Air),None,Some(Block(42))]),Err(()));
+  assert_eq!(projected_floor(-10,[Some(Air),Some(Block(42)),None]),Ok(Some((42,-11))));
+  assert!(is_air_name("minecraft:cave_air"));assert!(is_air_name("minecraft:void_air"));
+  assert!(!is_air_name("minecraft:glass"));assert!(!is_air_name("example:air"));
+ }
+ #[test] fn cave_window_clips_real_dimension_bounds(){
+  assert_eq!(cave_window(-64,-64,384),Some((-61,-64)));
+  assert_eq!(cave_window(128,0,128),Some((127,116)));
+  assert_eq!(cave_window(64,0,128),Some((67,52)));
+  assert_eq!(cave_window(-64,0,128),None);
+  assert_eq!(cave_window(320,0,128),None);
+ }
+ #[test] fn v4_exact_slice_and_v5_floor_terrain_remain_distinct(){
+  let mut cache=DimCache::for_dim(D);cache.cave.mode=1;
+  let k1=(1,1,64);let k2=(1,CAVE_FLOOR,64);
+  let mut slice=Level::new();let mut floor=Level::new();
+  insert_cell(&mut slice,k1,(1,2),c(0xff111111));
+  insert_cell(&mut floor,k2,(1,2),c(0xff222222));
+  cache.levels.insert(k1,slice);let mut caches=HashMap::new();caches.insert(D.into(),cache);
+  let mut v4=encode_checkpoint(A,&caches).unwrap();v4[..8].copy_from_slice(STATE_MAGIC_V4);
+  let mut loaded=decode_checkpoint(&v4,A,false).unwrap();
+  assert_eq!(loaded[D].cave.mode,1);assert_eq!(loaded[D].levels[&k1].cells[&(1,2)].color,0xff111111);
+  let c=loaded.get_mut(D).unwrap();c.cave.mode=CAVE_FLOOR;c.levels.insert(k2,floor);
+  let v5=encode_checkpoint(A,&loaded).unwrap();let loaded=decode_checkpoint(&v5,A,false).unwrap();
+  assert_eq!(loaded[D].cave.mode,CAVE_FLOOR);assert_eq!(loaded[D].levels[&k1].cells[&(1,2)].color,0xff111111);
+  assert_eq!(loaded[D].levels[&k2].cells[&(1,2)].color,0xff222222);
+  assert_ne!(tile_name(A,D,k1,(0,0)),tile_name(A,D,k2,(0,0)));
+  let mut invalid=v5;invalid[..8].copy_from_slice(STATE_MAGIC_V4);
+  assert!(decode_checkpoint(&invalid,A,false).is_none());
  }
  #[test] fn failed_checkpoint_and_failed_merge_preserve_all_prior_bytes_and_pending(){
   let f=Files::default();let k=(1,0,0);let tile=(0,0);let mut l=Level::new();let pt=(2,3);insert_cell(&mut l,k,pt,c(0xff010101));
