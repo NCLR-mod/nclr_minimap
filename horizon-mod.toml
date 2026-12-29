@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.26.0"
-description = "0.26.0：逐维度记忆地图档案并安全手动确认，保留整图导出和原存档。"
+version = "0.26.1"
+description = "0.26.1：世界地图区块范围选择、触屏拖动、坐标显示和维度隔离。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "8712bf2c648e14886469d2b8ade44ed620fb4ee18bb80c77818e3f68875adb43723c606cf691c05e2a0e160b01b8b66a4e4c5b75eef1cd21a3a5daead2b3b3ec"
+sha512 = "cd8eeb106e683b237a1fd7d60fc55d39908af5f4beadff85f60b19de5e5d66299642c93da9f49a0e49c770dd8403482bbd77d89908284880a6292e839efc6959"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

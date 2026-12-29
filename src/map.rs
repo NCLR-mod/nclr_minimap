@@ -155,14 +155,15 @@ const PANEL_LINE: u32 = 0xFF_39_46_5A;
 const MENU_BG: u32 = 0xF2_1B_22_2B;
 
 /// 右键菜单的条目（0.14.0：新增"分享坐标到聊天栏"，像 Xaero 一样把坐标发给队友）。
-const MENU_ITEMS: [&str; 5] = [
+const MENU_ITEMS: [&str; 6] = [
     "区块与区域信息",
     "创建标点",
     "传送到对应维度",
     "传送到这里",
     "分享坐标到聊天栏",
+    "选择区块范围（触屏拖动）",
 ];
-const MENU_ACTIONS: [u8; 5] = [0, 1, 2, 3, 7];
+const MENU_ACTIONS: [u8; 6] = [0, 1, 2, 3, 7, 9];
 
 /// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、换图标、分享、删除。
 const MENU_ITEMS_WAYPOINT: [&str; 7] = [
@@ -404,9 +405,61 @@ impl Terrain {
 
 /// 按下时记一笔记号：`moved` 为假就是轻点，抬起时开右键菜单。
 /// 0.6.3 起不再记中心点/维度了——地图不能拖，永远跟着玩家。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChunkRange {
+    from: [i32;2],
+    to: [i32;2],
+    dim: String,
+    archive: String,
+}
+impl ChunkRange {
+    fn bounds(&self)->([i32;2],[i32;2]){
+        ([self.from[0].min(self.to[0]),self.from[1].min(self.to[1])],
+         [self.from[0].max(self.to[0]),self.from[1].max(self.to[1])])
+    }
+    fn count(&self)->u64{
+        let (a,b)=self.bounds();
+        ((i64::from(b[0])-i64::from(a[0])+1)as u64)
+            .saturating_mul((i64::from(b[1])-i64::from(a[1])+1)as u64)
+    }
+    fn text(&self)->String{
+        let(a,b)=self.bounds();format!("C: ({}, {}) - ({}, {})",a[0],a[1],b[0],b[1])
+    }
+    fn current_for(&self,dim:&str,archive:&str)->bool{self.dim==dim&&self.archive==archive}
+}
+/// Convert GUI coordinates through the viewed dimension's map transform.
+fn chunk_at_view(point:[f32;2],area:[f32;4],cx:f64,cz:f64,scale:f64)->Option<[i32;2]>{
+    if !point.iter().chain(area.iter()).all(|v|v.is_finite())||!cx.is_finite()||!cz.is_finite()||!scale.is_finite()||scale<=0.0||area[2]<=0.0||area[3]<=0.0{return None}
+    let x=point[0].clamp(area[0],area[0]+area[2]);
+    let z=point[1].clamp(area[1],area[1]+area[3]);
+    let wx=cx+f64::from(x-area[0]-area[2]*0.5)*scale;
+    let wz=cz+f64::from(z-area[1]-area[3]*0.5)*scale;
+    if !wx.is_finite()||!wz.is_finite(){return None}
+    Some([(wx.floor()as i32).div_euclid(16),(wz.floor()as i32).div_euclid(16)])
+}
+/// One clipped rectangle, never a per-chunk loop.
+fn chunk_arm_rect(screen:[f32;2])->[f32;4]{
+    let w=192.0_f32.min((screen[0]-12.0).max(1.0));
+    [(screen[0]-w)*0.5,4.0,w,19.0]
+}
+fn chunk_range_rect(range:&ChunkRange,area:[f32;4],cx:f64,cz:f64,scale:f64)->Option<[f32;4]>{
+    if !scale.is_finite()||scale<=0.0||!cx.is_finite()||!cz.is_finite(){return None}
+    let(a,b)=range.bounds();
+    let mx=f64::from(area[0]+area[2]*0.5);let mz=f64::from(area[1]+area[3]*0.5);
+    let px=|block:f64|mx+(block-cx)/scale;let pz=|block:f64|mz+(block-cz)/scale;
+    let x0=px(f64::from(a[0])*16.0).max(f64::from(area[0]));
+    let z0=pz(f64::from(a[1])*16.0).max(f64::from(area[1]));
+    let x1=px((f64::from(b[0])+1.0)*16.0).min(f64::from(area[0]+area[2]));
+    let z1=pz((f64::from(b[1])+1.0)*16.0).min(f64::from(area[1]+area[3]));
+    if x1<=x0||z1<=z0{return None}
+    Some([x0 as f32,z0 as f32,(x1-x0)as f32,(z1-z0)as f32])
+}
 struct Drag {
     from: [f32; 2],
     moved: bool,
+    button: i32,
+    chunk: Option<ChunkRange>,
+    touch_selection: bool,
 }
 
 struct Menu {
@@ -421,6 +474,7 @@ struct Menu {
     /// `tp_y` 是不是可靠的落脚高度（区块已加载算出来的 / 标点自己存的）。
     /// 不可靠时传送到目标维度后等区块加载完再修正落脚点。
     y_known: bool,
+    chunk_range: Option<ChunkRange>,
 }
 
 struct Dialog {
@@ -458,6 +512,8 @@ struct Maps {
     grid: bool,
     selected: Option<String>,
     drag: Option<Drag>,
+    chunk_selection: Option<ChunkRange>,
+    chunk_armed: bool,
     frames: u64,
     markers: Vec<Marker>,
     menu: Option<Menu>,
@@ -508,6 +564,8 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         show_waypoints: true,
         selected: None,
         drag: None,
+        chunk_selection:None,
+        chunk_armed:false,
         frames: 0,
         markers: Vec::new(),
         menu: None,
@@ -609,6 +667,8 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     st.tab_page = 0;
     st.selected = None;
     st.drag = None;
+    st.chunk_selection=None;
+    st.chunk_armed=false;
     st.menu = None;
     st.dialog = None;
     st.info = None;
@@ -647,6 +707,8 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         let mut st = lock(&STATE);
         st.frames = 0;
         st.drag = None;
+        st.chunk_selection=None;
+        st.chunk_armed=false;
         st.menu = None;
         st.dialog = None;
     }
@@ -1031,6 +1093,7 @@ fn switch_tab(host: &dyn ClientHost, index: u8) {
         st.tab_page = 0;
     }
     st.selected = None;
+    st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
     st.menu = None;
     st.info = None;
     let dim = dims[index as usize].clone();
@@ -1651,6 +1714,8 @@ pub(crate) fn cached_archive(host:&dyn ClientHost)->Option<String>{
 fn world_ready(host:&dyn ClientHost)->bool{confirmed_archive(host).is_some()}
 fn cancel_world_actions(){
     export::cancel();
+    {let mut st=lock(&STATE);st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
+      if st.menu.as_ref().is_some_and(|m|m.chunk_range.is_some()){st.menu=None;}}
     *lock(&PENDING_TP)=None;*lock(&LANDING)=None;
     lock(&PANEL_DEL).clear();lock(&PANEL_ROWS).clear();
 }
@@ -1664,7 +1729,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     if !checkpoint_active(host){return false}
     {
         let mut st=lock(&STATE);
-        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}st.drag=None;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
+        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}st.drag=None;st.chunk_selection=None;st.chunk_armed=false;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
     }
     panel_reset(host);
     if key.is_empty(){return false}
@@ -2198,6 +2263,20 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     if cfg.footsteps{
         crate::footsteps::draw(draw,&st.world_key,&view_dim,(layer_key.1,layer_key.2),t0,area,None,|p|[mx+((p[0]-cx)/scale)as f32,my+((p[2]-cz)/scale)as f32]);
+    }
+    if let Some(range)=st.chunk_selection.as_ref().filter(|r|r.current_for(&view_dim,&st.world_key)){
+        if let Some([x,y,w,h])=chunk_range_rect(range,area,cx,cz,scale){
+            draw.fill([x,y,w,h],0x6042A5F5);
+            let line=1.0_f32.min(w).min(h);
+            draw.fill([x,y,w,line],0xFF8DDBFF);
+            draw.fill([x,y+h-line,w,line],0xFF8DDBFF);
+            draw.fill([x,y,line,h],0xFF8DDBFF);
+            draw.fill([x+w-line,y,line,h],0xFF8DDBFF);
+        }
+    }
+    if st.chunk_armed {
+        let rect=chunk_arm_rect(screen);
+        let _=draw.widget_button(rect,&Text::literal("拖动选区 · 点此取消"),true,false);
     }
     // 5) 八向方位标。
     draw_compass(draw, area);
@@ -3422,21 +3501,34 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
         *lock(&MENU_HITS) = Vec::new();
         return;
     };
-    let width = 330.0_f32.min(screen[0] - 16.0);
+    let width = 330.0_f32.min(screen[0] - 16.0).max(1.0);
+    if let Some(range)=menu.chunk_range.as_ref(){
+        if !range.current_for(&view_dim_of(&st),&st.world_key){drop(st);lock(&MENU_HITS).clear();return;}
+        let height=86.0_f32.min(screen[1]-12.0).max(1.0);
+        let x=menu.point[0].min(screen[0]-width-6.0).max(6.0);
+        let y=menu.point[1].min(screen[1]-height-6.0).max(6.0);
+        draw.fill([x,y,width,height],MENU_BG);
+        draw.fill([x,y,width,1.0],PANEL_LINE);
+        draw.text(&range.text(),[x+8.0,y+7.0],TEXT,true);
+        draw.text(&format!("{} 个区块 · {}",range.count(),dimension_name(&range.dim)),[x+8.0,y+21.0],GOLD,true);
+        let copy=[x+6.0,y+38.0,width-12.0,20.0];
+        let close=[x+6.0,y+60.0,width-12.0,20.0];
+        draw.text("显示区块坐标范围",[copy[0]+6.0,copy[1]+5.0],TEXT,true);
+        draw.text("取消",[close[0]+6.0,close[1]+5.0],TEXT,true);
+        drop(st);
+        *lock(&MENU_HITS)=vec![(10,copy),(11,close)];
+        return;
+    }
     let waypoint_menu = menu.waypoint.is_some();
     let (items, actions): (&[&str], &[u8]) = if waypoint_menu {
         (&MENU_ITEMS_WAYPOINT, &MENU_ACTIONS_WAYPOINT)
     } else {
         (&MENU_ITEMS, &MENU_ACTIONS)
     };
-    let header = if waypoint_menu {
-        60.0
-    } else if menu.dim == "minecraft:the_end" {
-        30.0
-    } else {
-        48.0
-    };
-    let height = header + items.len() as f32 * 22.0 + 8.0;
+    let header = if waypoint_menu { 60.0 }
+        else if menu.dim == "minecraft:the_end" {44.0} else {62.0};
+    let row_h=22.0_f32.min(((screen[1]-header-20.0)/items.len().max(1)as f32).max(14.0));
+    let height = header + items.len() as f32 * row_h + 8.0;
     let x = menu.point[0].min(screen[0] - width - 6.0).max(6.0);
     let y = menu.point[1].min(screen[1] - height - 6.0).max(6.0);
     draw.fill([x, y, width, height], MENU_BG);
@@ -3460,7 +3552,7 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
         TEXT,
         true,
     );
-    if header > 30.0 {
+    if waypoint_menu||menu.dim!="minecraft:the_end" {
         if let Some((dx, dz)) = destination(menu.world, &menu.dim, &st.world_key) {
             let label = if menu.dim == "minecraft:the_nether" {
                 "下界传送门 → 主世界"
@@ -3475,13 +3567,17 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
             );
         }
     }
+    if !waypoint_menu{
+        draw.text(&format!("C: {} {}",menu.world[0].div_euclid(16),menu.world[2].div_euclid(16)),
+            [x+12.0,y+header-23.0],TEXT_DIM,true);
+    }
     let sep = y + header - 8.0;
     draw.fill([x + 6.0, sep, width - 12.0, 1.0], PANEL_LINE);
     let mut hits = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let iy = y + header + index as f32 * 22.0;
-        draw.text(item, [x + 14.0, iy + 6.0], 0xFF_E9_ED_F1, true);
-        hits.push((actions[index], [x + 6.0, iy, width - 12.0, 22.0]));
+        let iy = y + header + index as f32 * row_h;
+        draw.text(item, [x + 14.0, iy + (row_h-10.0).max(0.0)*0.5], 0xFF_E9_ED_F1, true);
+        hits.push((actions[index], [x + 6.0, iy, width - 12.0, row_h]));
     }
     drop(st);
     *lock(&MENU_HITS) = hits;
@@ -3823,6 +3919,7 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         biome,
         waypoint: None,
         y_known,
+        chunk_range:None,
     });
 }
 
@@ -3899,6 +3996,7 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
         biome,
         waypoint: Some(point.name.clone()),
         y_known,
+        chunk_range:None,
     });
 }
 
@@ -3928,6 +4026,7 @@ fn center_waypoint(name:&str){
  let cache=st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
  cache.center_x=point.pos[0];cache.center_z=point.pos[2];cache.follow=false;cache.seeded=true;
  st.terrain=Terrain::new();st.selected=Some(name.to_string());st.dirty=true;
+  st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
 }
 fn run_menu(host: &dyn ClientHost, action: u8) {
     let (menu, current, archive) = {
@@ -3937,7 +4036,19 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
     let Some(menu) = menu else {
         return;
     };
+    if let Some(range)=menu.chunk_range {
+        let mut st=lock(&STATE);
+        let valid=range.current_for(&view_dim_of(&st),&archive);
+        st.chunk_selection=None;st.chunk_armed=false;
+        drop(st);
+        if action==10&&valid{
+            let text=format!("{} · {}",dimension_name(&range.dim),range.text());
+            say(&text);
+        }
+        return;
+    }
     match action {
+        9=>{let mut st=lock(&STATE);st.chunk_selection=None;st.drag=None;st.chunk_armed=true;}
         8=>{if let Some(name)=menu.waypoint{center_waypoint(&name);say("已定位标点（未传送）");}},
         0 => {
             lock(&STATE).info = Some(Info {
@@ -4017,7 +4128,7 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
             queue_teleport(line);
             say("已分享到聊天栏");
         }
-        _ => {
+        3 => {
             // 传送到这里：点的就是这个维度里的这个坐标。
             teleport(
                 [menu.world[0], menu.tp_y, menu.world[2]],
@@ -4026,6 +4137,7 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
                 menu.y_known,
             );
         }
+        _=>{},
     }
 }
 
@@ -4147,6 +4259,11 @@ pub(crate) fn mouse_pressed(
         event.cancelled=true;return Flow::Cancel;
     }
 
+    if button==0&&hit(chunk_arm_rect(screen),point)&&lock(&STATE).chunk_armed{
+        let mut st=lock(&STATE);st.chunk_armed=false;st.chunk_selection=None;st.drag=None;
+        event.cancelled=true;return Flow::Cancel;
+    }
+
     // 对话框开着：它吃掉全部输入。
     {
         let mut st = lock(&STATE);
@@ -4186,8 +4303,7 @@ pub(crate) fn mouse_pressed(
         if let Some(action) = hit_action {
             run_menu(host, action);
         } else {
-            lock(&STATE).menu = None;
-            lock(&STATE).info = None;
+            let mut st=lock(&STATE);st.menu=None;st.info=None;st.chunk_selection=None;
         }
         event.cancelled = true;
         return Flow::Cancel;
@@ -4350,7 +4466,7 @@ pub(crate) fn mouse_pressed(
             .find(|(_, rect)| hit(*rect, point))
             .map(|(name, _)| name.clone())
     };
-    if let Some(name) = del {
+    if button==0 && let Some(name) = del {
         match waypoints::remove(host, &name) {
             Some(gone) => {
                 let mut st = lock(&STATE);
@@ -4382,7 +4498,7 @@ pub(crate) fn mouse_pressed(
     });
     if let Some(name) = picked {
         // 0.11.3：点标点（面板行或地图徽标）不光选中，还弹出标点菜单——可直接传送。
-        lock(&STATE).selected = Some(name.clone());
+        {let mut st=lock(&STATE);st.selected=Some(name.clone());st.drag=None;st.chunk_selection=None;st.chunk_armed=false;}
         open_waypoint_menu(host, &name, point);
         event.cancelled = true;
         return Flow::Cancel;
@@ -4394,10 +4510,17 @@ pub(crate) fn mouse_pressed(
         // 不可重入，点任意地图坐标都会直接 panic 并停掉整个模组。
         // 0.6.3：只记按下点，拖不动地图（地图永远以玩家为中心）。
         let mut st = lock(&STATE);
-        st.drag = Some(Drag {
-            from: point,
-            moved: false,
-        });
+        if button!=0&&button!=1{event.cancelled=true;return Flow::Cancel;}
+        if st.drag.as_ref().is_some_and(|d|d.button!=button as i32){event.cancelled=true;return Flow::Cancel;}
+        let touch_selection=st.chunk_armed&&button==0;
+        let select=button==1||touch_selection;
+        st.chunk_armed=false;st.chunk_selection=None;
+        let chunk=if select{
+            let dim=view_dim_of(&st);
+            st.caches.get(&dim).and_then(|c|chunk_at_view(point,map_rect(screen),c.center_x,c.center_z,c.scale))
+                .map(|corner|ChunkRange{from:corner,to:corner,dim,archive:st.world_key.clone()})
+        }else{None};
+        st.drag = Some(Drag {from:point,moved:false,button:button as i32,chunk,touch_selection});
         st.selected = None;
     }
     event.cancelled = true;
@@ -4425,10 +4548,27 @@ pub(crate) fn mouse_released(
         }
     }
     let tap = {
-        let mut st = lock(&STATE);
-        match st.drag.take() {
-            Some(drag) if !drag.moved => Some(drag.from),
-            _ => None,
+        let mut st=lock(&STATE);
+        if st.drag.as_ref().is_some_and(|drag|drag.button!=event.button as i32){
+            event.cancelled=true;return Flow::Cancel;
+        }
+        match st.drag.take(){
+            Some(drag) if drag.chunk.is_some()&&(drag.moved||drag.touch_selection)=>{
+                let mut range=drag.chunk.unwrap();let dim=view_dim_of(&st);
+                let screen=[event.screen.rect[2],event.screen.rect[3]];
+                if range.current_for(&dim,&st.world_key){
+                    if let Some(c)=st.caches.get(&dim){
+                        if let Some(end)=chunk_at_view(event.screen.mouse,map_rect(screen),c.center_x,c.center_z,c.scale){range.to=end;}
+                    }
+                    let anchor=event.screen.mouse;
+                    st.chunk_selection=Some(range.clone());
+                    *lock(&MENU_HITS)=Vec::new();
+                    st.menu=Some(Menu{world:[0;3],tp_y:0,point:anchor,dim,biome:String::new(),waypoint:None,y_known:false,chunk_range:Some(range)});
+                }
+                None
+            }
+            Some(drag) if !drag.moved=>Some(drag.from),
+            _=>None,
         }
     };
     // 触屏没有右键：轻点（没拖动）就是原 mod 的长按/右键菜单。
@@ -4458,9 +4598,22 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
         if st.menu.is_some() {
             return Flow::Continue;
         }
-        let Some((from, was_moved)) = st.drag.as_ref().map(|drag| (drag.from, drag.moved)) else {
-            return Flow::Continue;
-        };
+        let Some((from,was_moved,button,chunk,touch))=st.drag.as_ref().map(|d|(d.from,d.moved,d.button,d.chunk.clone(),d.touch_selection))else{return Flow::Continue;};
+        if button!=event.button as i32{event.cancelled=true;return Flow::Cancel;}
+        if let Some(mut range)=chunk{
+            let moved=was_moved||(event.screen.mouse[0]-from[0]).abs()+(event.screen.mouse[1]-from[1]).abs()>2.0;
+            let dim=view_dim_of(&st);
+            if !range.current_for(&dim,&st.world_key){st.drag=None;st.chunk_selection=None;event.cancelled=true;return Flow::Cancel;}
+            if moved||touch{
+                if let Some(c)=st.caches.get_mut(&dim){
+                    let area=map_rect([event.screen.rect[2],event.screen.rect[3]]);
+                    if let Some(end)=chunk_at_view(event.screen.mouse,area,c.center_x,c.center_z,c.scale){range.to=end;c.follow=false;}
+                }
+                st.chunk_selection=Some(range.clone());
+            }
+            if let Some(d)=st.drag.as_mut(){d.moved=moved;d.chunk=Some(range);}
+            event.cancelled=true;return Flow::Cancel;
+        }
         // 0.8.0：手指按住地图划动 = 平移视野（地图跟手走，往左划看东边）。
         // 0.8.6：起步阈值从 3 像素收到 2 像素，稍微一动就跟手，不用"先按住再拖"。
         let dx = (event.screen.mouse[0] - from[0]) as f64;
@@ -4478,7 +4631,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
         }
         if let Some(drag) = st.drag.as_mut() {
             drag.moved = moved;
-            drag.from = event.screen.mouse;
+            if moved{drag.from=event.screen.mouse;}
         }
     }
     event.cancelled = true;
@@ -4493,6 +4646,9 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     if lock(&STATE).dialog.is_some() {
         return Flow::Continue;
+    }
+    if lock(&STATE).drag.as_ref().is_some_and(|d|d.chunk.is_some()){
+        event.cancelled=true;return Flow::Cancel;
     }
     if lock(&STATE).list_open&&hit(panel_rect([event.screen.rect[2],event.screen.rect[3]]),event.screen.mouse){
         if let Some(ui)=lock(&PANEL_UI).as_mut(){panel_move(ui,-(event.scroll[1].signum()as i32));}
@@ -4561,6 +4717,10 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     {
         let mut st = lock(&STATE);
         match event.key {
+            "key.keyboard.escape" if st.chunk_armed||st.chunk_selection.is_some()||st.drag.as_ref().is_some_and(|d|d.chunk.is_some())=>{
+                st.chunk_armed=false;st.chunk_selection=None;st.drag=None;
+                if st.menu.as_ref().is_some_and(|m|m.chunk_range.is_some()){st.menu=None;}
+            }
             "key.keyboard.escape" | "key.keyboard.m" => request_close(),
             "key.keyboard.n" => {
                 drop(st);
@@ -5099,4 +5259,26 @@ mod waypoint_editor_layout_tests{
    }
   }
  }
+}
+
+
+#[cfg(test)]
+#[test]
+fn chunk_selection_geometry_is_negative_safe_bounded_and_scoped(){
+    let area=[0.0,0.0,100.0,100.0];
+    assert_eq!(chunk_at_view([49.0,49.0],area,0.0,0.0,1.0),Some([-1,-1]));
+    assert_eq!(chunk_at_view([50.0,50.0],area,0.0,0.0,1.0),Some([0,0]));
+    assert_eq!(chunk_at_view([-100.0,200.0],area,0.0,0.0,1.0),Some([-4,3]));
+    assert_eq!(chunk_at_view([50.0,50.0],area,0.0,0.0,f64::NAN),None);
+    let r=ChunkRange{from:[1,0],to:[-2,-1],dim:"minecraft:overworld".into(),archive:"map_a".into()};
+    assert_eq!(r.bounds(),([-2,-1],[1,0]));assert_eq!(r.count(),8);
+    assert_eq!(chunk_range_rect(&r,area,0.0,0.0,1.0),Some([18.0,34.0,64.0,32.0]));
+    assert_eq!(chunk_range_rect(&r,area,1000.0,1000.0,1.0),None);
+    assert!(r.current_for("minecraft:overworld","map_a"));
+    assert!(!r.current_for("minecraft:the_nether","map_a"));
+    assert!(!r.current_for("minecraft:overworld","map_b"));
+    for screen in [[176.0,240.0],[320.0,200.0],[1024.0,768.0]]{
+        let [x,y,w,h]=chunk_arm_rect(screen);
+        assert!(x>=0.0&&y>=0.0&&x+w<=screen[0]&&y+h<=screen[1]);
+    }
 }
