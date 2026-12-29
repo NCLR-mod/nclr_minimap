@@ -462,6 +462,21 @@ struct Drag {
     touch_selection: bool,
 }
 
+fn start_map_drag(st:&mut Maps,point:[f32;2],screen:[f32;2],button:i32)->bool{
+ if !matches!(button,0|1)||!hit(map_rect(screen),point){return false}
+ if st.drag.as_ref().is_some_and(|d|d.button!=button){return false}
+ let touch_selection=st.chunk_armed&&button==0;
+ let select=button==1||touch_selection;
+ st.chunk_armed=false;st.chunk_selection=None;
+ let chunk=if select{
+  let dim=view_dim_of(st);
+  st.caches.get(&dim).and_then(|c|chunk_at_view(point,map_rect(screen),c.center_x,c.center_z,c.scale))
+   .map(|corner|ChunkRange{from:corner,to:corner,dim,archive:st.world_key.clone()})
+ }else{None};
+ st.drag=Some(Drag{from:point,moved:false,button,chunk,touch_selection});
+ st.selected=None;
+ true
+}
 struct Menu {
     world: [i32; 3],
     /// 真要传送时用的 Y：Y 层模式下点到空洞就落在这一层，点到实心就落到地表。
@@ -475,8 +490,13 @@ struct Menu {
     /// 不可靠时传送到目标维度后等区块加载完再修正落脚点。
     y_known: bool,
     chunk_range: Option<ChunkRange>,
+    distance: Option<f64>,
 }
 
+struct JumpDialog{
+ widgets:Widgets,fields:[WidgetId;2],go:WidgetId,cancel:WidgetId,
+ archive:String,dim:String,recording_dim:String,screen:[f32;2],warning:String
+}
 struct Dialog {
     widgets: Widgets,
     field: WidgetId,
@@ -518,6 +538,7 @@ struct Maps {
     markers: Vec<Marker>,
     menu: Option<Menu>,
     dialog: Option<Dialog>,
+    jump: Option<JumpDialog>,
     info: Option<Info>,
     list_open: bool,
     /// 0.13.0：着色模式（0 标准 / 1 高度 / 2 群系 / 3 光照）。
@@ -570,6 +591,7 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         markers: Vec::new(),
         menu: None,
         dialog: None,
+        jump: None,
         info: None,
         list_open: false,
         lod_blocks: 256.0,
@@ -671,6 +693,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     st.chunk_armed=false;
     st.menu = None;
     st.dialog = None;
+    if let Some(mut jump)=st.jump.take(){jump.widgets.set_focus(host,None);}
     st.info = None;
     st.notice = None;
     if let Some(camera) = camera {
@@ -710,7 +733,8 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         st.chunk_selection=None;
         st.chunk_armed=false;
         st.menu = None;
-        st.dialog = None;
+        if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}
+        if let Some(mut jump)=st.jump.take(){jump.widgets.set_focus(host,None);}
     }
 }
 
@@ -1700,7 +1724,7 @@ fn finish_recovery(host:&dyn ClientHost){
     if ok{st.recovering=false;st.dirty=false;}
 }
 // Called by lifecycle hooks even if the full-screen map was never opened.
-pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){cancel_world_actions();let _=checkpoint_active(host);}
+pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){cancel_world_actions();cancel_jump(&mut lock(&STATE),host);let _=checkpoint_active(host);}
 pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{export::cancel();checkpoint_active(host)}
 
 pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
@@ -1729,7 +1753,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     if !checkpoint_active(host){return false}
     {
         let mut st=lock(&STATE);
-        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}st.drag=None;st.chunk_selection=None;st.chunk_armed=false;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
+        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}if let Some(mut jump)=st.jump.take(){jump.widgets.set_focus(host,None);}st.drag=None;st.chunk_selection=None;st.chunk_armed=false;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
     }
     panel_reset(host);
     if key.is_empty(){return false}
@@ -1920,6 +1944,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let screen = draw.size();
     *lock(&LAST_SCREEN) = screen;
     if !world_ready(host){
+        cancel_jump(&mut lock(&STATE),host);
         draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
         let hint=if crate::profiles::needs_choice(host){"请选择当前维度的地图档案，确认前不会记录地形"}else if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
         draw.text(hint,[(screen[0]-draw.text_width(hint))*0.5,screen[1]*0.5],GOLD,true);
@@ -1958,8 +1983,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let cache = st.caches.entry(view_dim.clone()).or_insert_with(||DimCache::for_dim(&view_dim));
         // 0.8.0：拖过地图就停在拖动的位置（手指滑动看周围），没拖过才一直跟着玩家。
         if live && cache.follow {
-            cache.center_x = cam[0];
-            cache.center_z = cam[2];
+            if let Some(pos)=host.local_player().and_then(|p|p.entity().position(host)){
+                cache.center_x=pos[0];cache.center_z=pos[2];
+            }
         }
         cache.seeded = true;
     }
@@ -2497,14 +2523,18 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let _=draw.widget_button(tool_rect(13),&Text::literal("足迹"),true,cfg.footsteps);
     let exporting=export::active();
     let _=draw.widget_button(tool_rect(14),&Text::literal(if exporting{"取消"}else{"导出"}),true,exporting);
+    let _=draw.widget_button(tool_rect(15),&Text::literal("坐标"),true,false);
+    let show_points=lock(&STATE).show_waypoints;
+    let _=draw.widget_button(tool_rect(16),&Text::literal("标点"),true,show_points);
+    let _=draw.widget_button(tool_rect(17),&Text::literal("跟随"),live,following);
     // Offline dimension tabs are historical views of the currently selected
     // archive, not permission to record to a different dimension's archive.
     if let Some(name)=crate::profiles::display_name(host){
         let prefix=if live{"记录档案: "}else{"浏览档案: "};
         let mut title=format!("{prefix}{name}");
-        let max=(screen[0]-132.).max(0.);
+        let max=(screen[0]-16.).max(0.);
         while !title.is_empty()&&draw.text_width(&title)>max{title.pop();}
-        if title.len()>prefix.len(){draw.text(&title,[126.,92.],GOLD,true);}
+        if title.len()>prefix.len(){let w=draw.text_width(&title);draw.text(&title,[(screen[0]-w-8.).max(8.),(bar_rect(screen)[1]-32.).max(110.)],GOLD,true);}
     }
     if slime_now {
         let rect = slime_rect();
@@ -2534,12 +2564,10 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
 
     // 10) 底部信息条：两边维度的坐标 + 生物群系。
-    let bar_pos = if live {
-        camera.position
-    } else {
-        [cx, cam[1], cz]
-    };
-    draw_bar(draw, host, screen, bar_pos, &view_dim);
+    let (bar_pos,y_known)=if live{
+        (host.local_player().and_then(|p|p.entity().position(host)).unwrap_or(camera.position),true)
+    }else{([cx,f64::from(cave.y),cz],cave.mode!=0)};
+    draw_bar(draw,host,screen,bar_pos,&view_dim,y_known);
 
     // 11) 0.16.0：原右上角按钮已全部移到左侧工具栏，这里不再重复绘制。
 
@@ -2558,6 +2586,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     draw_info(draw, screen);
     draw_notice(draw, screen, clock);
     draw_dialog(draw, host, screen, mouse);
+    draw_jump(draw,host,screen,mouse);
     crate::profiles::draw(host,draw,screen,mouse);
 
     // 14) 自检行（0.6.4）。闪退时没有任何日志，只能靠这一行看"死之前"的规模：
@@ -3201,6 +3230,7 @@ fn draw_bar(
     screen: [f32; 2],
     pos: [f64; 3],
     view_dim: &str,
+    y_known:bool,
 ) {
     let [bx, by, bw, bh] = bar_rect(screen);
     draw.fill([bx, by, bw, bh], BAR_BG);
@@ -3210,25 +3240,16 @@ fn draw_bar(
     let z = pos[2].floor() as i32;
     let current_dim = lock(&STATE).current.clone();
     let dim = view_dim;
-    let line1 = match dim {
-        "minecraft:the_nether" => format!(
-            "下界：X {} Y {} Z {}    主世界：X {} Z {}",
-            x,
-            y,
-            z,
-            x * 8,
-            z * 8
-        ),
-        "minecraft:the_end" => format!("末地：X {} Y {} Z {}    下界：—", x, y, z),
-        _ => format!(
-            "主世界：X {} Y {} Z {}    下界：X {} Z {}",
-            x,
-            y,
-            z,
-            x / 8,
-            z / 8
-        ),
-    };
+    let y_text=if y_known{y.to_string()}else{"—".into()};
+    let archive=lock(&STATE).world_key.clone();
+    let counterpart=wc::portal_block([x,y,z],dim,&archive);
+    let y_label=if view_dim!=current_dim&&y_known{"层Y"}else{"Y"};
+    let mut line1=format!("{}：X {x} {y_label} {y_text} Z {z}",dimension_name(dim));
+    if let Some((dx,dz))=counterpart{
+        let other=if dim=="minecraft:the_nether"{"主世界"}else{"下界"};
+        line1.push_str(&format!(" · {other} X {dx} Z {dz}"));
+    }
+    let line1=fit_text(draw,&line1,(bw-28.).max(1.));
     draw.text(&line1, [bx + 14.0, by + bh * 0.16], TEXT, true);
     // 第二行：生物群系（短剑图标 + 金色名字），末地/下界也一样。
     let biome = if view_dim == current_dim {
@@ -3495,6 +3516,15 @@ fn player_marker(draw: &mut dyn DrawContext, x: f32, y: f32, yaw: f32) {
     let _ = draw.gui_paint(&draws);
 }
 
+fn menu_layout(height:f32,items:usize,lines:usize)->(f32,f32,usize){
+ let available=(height-12.).max(1.);
+ let count=items.max(1) as f32;
+ let max_header=(available-6.-count*13.).max(0.);
+ let n=lines.min(((max_header-10.).max(0.)/12.) as usize);
+ let header=(10.+n as f32*12.).min(available*0.5);
+ let row_h=((available-header-6.)/count).clamp(1.,22.);
+ (header,row_h,n)
+}
 fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
     let st = lock(&STATE);
     let Some(menu) = st.menu.as_ref() else {
@@ -3525,51 +3555,24 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
     } else {
         (&MENU_ITEMS, &MENU_ACTIONS)
     };
-    let header = if waypoint_menu { 60.0 }
-        else if menu.dim == "minecraft:the_end" {44.0} else {62.0};
-    let row_h=22.0_f32.min(((screen[1]-header-20.0)/items.len().max(1)as f32).max(14.0));
-    let height = header + items.len() as f32 * row_h + 8.0;
-    let x = menu.point[0].min(screen[0] - width - 6.0).max(6.0);
-    let y = menu.point[1].min(screen[1] - height - 6.0).max(6.0);
-    draw.fill([x, y, width, height], MENU_BG);
-    draw.fill([x, y, width, 1.0], PANEL_LINE);
-    draw.fill([x, y + height - 1.0, width, 1.0], PANEL_LINE);
-    draw.fill([x, y, 1.0, height], PANEL_LINE);
-    draw.fill([x + width - 1.0, y, 1.0, height], PANEL_LINE);
-    let coords_y = if let Some(name) = &menu.waypoint {
-        let short: String = name.chars().take(16).collect();
-        draw.text(&format!("标点：{}", short), [x + 12.0, y + 8.0], GOLD, true);
-        y + 22.0
-    } else {
-        y + 8.0
-    };
-    draw.text(
-        &format!(
-            "X: {}   Y: {}   Z: {}",
-            menu.world[0], menu.world[1], menu.world[2]
-        ),
-        [x + 12.0, coords_y],
-        TEXT,
-        true,
-    );
-    if waypoint_menu||menu.dim!="minecraft:the_end" {
-        if let Some((dx, dz)) = destination(menu.world, &menu.dim, &st.world_key) {
-            let label = if menu.dim == "minecraft:the_nether" {
-                "下界传送门 → 主世界"
-            } else {
-                "主世界 → 下界"
-            };
-            draw.text(
-                &format!("{}: X {} Z {}（Y 待确认）", label, dx, dz),
-                [x + 12.0, coords_y + 14.0],
-                LAVENDER,
-                true,
-            );
-        }
+    let mut lines:Vec<(String,u32)>=Vec::new();
+    if let Some(name)=&menu.waypoint{lines.push((format!("标点：{}",name.chars().take(16).collect::<String>()),GOLD));}
+    lines.push((format!("X {} · Y {} · Z {}",menu.world[0],menu.world[1],menu.world[2]),TEXT));
+    lines.push((menu.distance.map_or("水平距离：—（其他维度或未知）".into(),|d|format!("水平距离：{d:.1} 格")),GOLD));
+    if let Some((dx,dz))=destination(menu.world,&menu.dim,&st.world_key){
+        let label=if menu.dim=="minecraft:the_nether"{"主世界"}else{"下界"};
+        lines.push((format!("{label} X {dx} Z {dz}（Y 待确认）"),LAVENDER));
     }
-    if !waypoint_menu{
-        draw.text(&format!("C: {} {}",menu.world[0].div_euclid(16),menu.world[2].div_euclid(16)),
-            [x+12.0,y+header-23.0],TEXT_DIM,true);
+    if !waypoint_menu{lines.push((format!("区块 {} {}",menu.world[0].div_euclid(16),menu.world[2].div_euclid(16)),TEXT_DIM));}
+    let (header,row_h,n)=menu_layout(screen[1],items.len(),lines.len());
+    let height=header+items.len()as f32*row_h+6.;
+    let x=menu.point[0].min(screen[0]-width-6.).max(6.);
+    let y=menu.point[1].min(screen[1]-height-6.).max(0.);
+    draw.fill([x,y,width,height],MENU_BG);
+    draw.fill([x,y,width,1.],PANEL_LINE);draw.fill([x,y+height-1.,width,1.],PANEL_LINE);
+    for (i,(line,color)) in lines.iter().take(n).enumerate(){
+        let line=fit_text(draw,line,width-18.);
+        draw.text(&line,[x+9.,y+5.+i as f32*12.],*color,true);
     }
     let sep = y + header - 8.0;
     draw.fill([x + 6.0, sep, width - 12.0, 1.0], PANEL_LINE);
@@ -3654,6 +3657,81 @@ fn layout_dialog(dialog:&mut Dialog,screen:[f32;2]){
   if let Some(b)=dialog.widgets.button_mut(id){b.rect=rect;}
  }
  for(i,rect)in icon_button_rects(l.rect).into_iter().enumerate(){if let Some(b)=dialog.widgets.button_mut(dialog.icon_buttons[i]){b.rect=rect;}}
+}
+fn jump_layout(screen:[f32;2])->([f32;4],[[f32;4];2],[f32;4],[f32;4]){
+ let w=290.0_f32.min((screen[0]-12.).max(1.));let h=112.0_f32.min((screen[1]-12.).max(1.));
+ let x=(screen[0]-w)*0.5;let y=(screen[1]-h)*0.5;
+ let half=((w-27.)*0.5).max(1.);
+ let fields=[[x+9.,y+h*0.32,half,(h*0.20).max(1.)],[x+18.+half,y+h*0.32,half,(h*0.20).max(1.)]];
+ let go=[x+9.,y+h*0.73,half,(h*0.20).max(1.)];let cancel=[x+18.+half,y+h*0.73,half,(h*0.20).max(1.)];
+ ([x,y,w,h],fields,go,cancel)
+}
+fn jump_coords(raw:[&str;2])->Option<[f64;2]>{
+ let pos=[wc::parse_xz(raw[0])?,wc::parse_xz(raw[1])?];
+ pos.iter().all(|x|wc::valid_block(x.floor()as i32)).then_some(pos)
+}
+fn layout_jump(j:&mut JumpDialog,screen:[f32;2]){
+ if j.screen==screen{return}
+ let (_,fields,go,cancel)=jump_layout(screen);j.screen=screen;
+ for (i,id) in j.fields.into_iter().enumerate(){if let Some(f)=j.widgets.text_field_mut(id){f.rect=fields[i];}}
+ if let Some(b)=j.widgets.button_mut(j.go){b.rect=go;}
+ if let Some(b)=j.widgets.button_mut(j.cancel){b.rect=cancel;}
+}
+fn open_jump(host:&dyn ClientHost,screen:[f32;2]){
+ let Some(archive)=confirmed_archive(host)else{return};
+ let Some(recording_dim)=host.local_player().and_then(|p|p.level(host)).and_then(|l|l.dimension().id(host))else{return};
+ panel_blur(host);
+ let mut st=lock(&STATE);let dim=view_dim_of(&st);
+ let Some(cache)=st.caches.get(&dim)else{return};
+ let pos=[cache.center_x,cache.center_z];
+ let (_,rects,go,cancel)=jump_layout(screen);
+ let mut widgets=Widgets::new();
+ let fields=std::array::from_fn(|i|widgets.add_text_field(TextField::new(rects[i],20)));
+ for (i,id) in fields.into_iter().enumerate(){if let Some(f)=widgets.text_field_mut(id){f.set_value(&wc::format_coord(pos[i]));f.message=["X 坐标","Z 坐标"][i].into();}}
+ let go=widgets.add_button(Button::new(go,Text::literal("定位")));
+ let cancel=widgets.add_button(Button::new(cancel,Text::literal("取消")));
+ if let Some(mut old)=st.jump.take(){old.widgets.set_focus(host,None);}
+ widgets.set_focus(host,Some(fields[0]));
+ st.menu=None;st.info=None;st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
+ st.jump=Some(JumpDialog{widgets,fields,go,cancel,archive,dim,recording_dim,screen,warning:String::new()});
+}
+fn cancel_jump(st:&mut Maps,host:&dyn ClientHost){
+ if let Some(mut j)=st.jump.take(){j.widgets.set_focus(host,None);}
+}
+fn apply_jump(st:&mut Maps,archive:&str,dim:&str,pos:[f64;2])->bool{
+ if st.world_key!=archive||view_dim_of(st)!=dim||st.storage_blocked||st.recovering||!pos.iter().all(|p|p.is_finite()&&wc::valid_block(p.floor()as i32)){return false}
+ let Some(cache)=st.caches.get_mut(dim)else{return false};
+ cache.center_x=pos[0];cache.center_z=pos[1];cache.seeded=true;cache.follow=false;
+ st.selected=None;st.terrain=Terrain::new();st.dirty=true;st.menu=None;st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
+ true
+}
+fn commit_jump(host:&dyn ClientHost){
+ let archive=confirmed_archive(host);
+ let actual=host.local_player().and_then(|p|p.level(host)).and_then(|l|l.dimension().id(host));
+ let mut st=lock(&STATE);
+ let Some(j)=st.jump.as_ref()else{return};
+ if archive.as_deref()!=Some(j.archive.as_str())||view_dim_of(&st)!=j.dim||actual.as_deref()!=Some(j.recording_dim.as_str()){cancel_jump(&mut st,host);return}
+ let raw=j.fields.map(|id|j.widgets.text_field(id).map(|f|f.value().to_owned()).unwrap_or_default());
+ let Some(pos)=jump_coords([&raw[0],&raw[1]])else{if let Some(j)=st.jump.as_mut(){j.warning="坐标无效，请输入世界边界内的数字。".into();}return};
+ let key=j.archive.clone();let dim=j.dim.clone();
+ let ok=apply_jump(&mut st,&key,&dim,pos);
+ if ok{cancel_jump(&mut st,host);let clock=st.frames;st.notice=Some((format!("已定位 X {} Z {}（未传送）",wc::format_coord(pos[0]),wc::format_coord(pos[1])),clock));}
+}
+fn draw_jump(draw:&mut dyn DrawContext,host:&dyn ClientHost,screen:[f32;2],mouse:[f32;2]){
+ let mut st=lock(&STATE);let dim=view_dim_of(&st);let archive=st.world_key.clone();let recording=st.current.clone();
+ if st.jump.as_ref().is_some_and(|j|j.dim!=dim||j.archive!=archive||j.recording_dim!=recording){cancel_jump(&mut st,host);}
+ let Some(j)=st.jump.as_mut()else{return};
+ layout_jump(j,screen);
+ let (r,fields,_,_)=jump_layout(screen);let [x,y,w,h]=r;
+ draw.fill([0.,0.,screen[0],screen[1]],0xB0000000);draw.fill(r,PANEL_BG);
+ draw.text(&fit_text(draw,&format!("坐标定位 · {}",dimension_name(&j.dim)),w-16.),[x+8.,y+5.],GOLD,true);
+ for(i,label)in ["X","Z"].into_iter().enumerate(){draw.text(label,[fields[i][0],y+h*0.20],TEXT_DIM,false);}
+ let msg=if j.warning.is_empty(){"只移动地图视角，不传送、不创建标点。"}else{&j.warning};
+ draw.text(&fit_text(draw,msg,w-16.),[x+8.,y+h*0.58],TEXT_DIM,false);
+ let _=j.widgets.draw(draw,host,mouse);
+}
+fn jump_outcome(j:&JumpDialog,outcome:Outcome)->DialogAction{
+ match outcome{Outcome::Submitted(_)=>DialogAction::Save,Outcome::Pressed(id) if id==j.go=>DialogAction::Save,Outcome::Pressed(id) if id==j.cancel=>DialogAction::Cancel,_=>DialogAction::Stay}
 }
 fn draw_dialog(draw:&mut dyn DrawContext,host:&dyn ClientHost,screen:[f32;2],mouse:[f32;2]){
  let mut st=lock(&STATE);let Some(dialog)=st.dialog.as_mut()else{return};layout_dialog(dialog,screen);
@@ -3866,6 +3944,14 @@ fn standing_y(host: &dyn ClientHost, dim: &str, x: i32, z: i32, near: i32) -> Op
         .flatten()
 }
 
+fn horizontal_distance(player:[f64;3],target:[f64;2])->Option<f64>{
+ let n=(target[0]-player[0]).hypot(target[1]-player[2]);n.is_finite().then_some(n)
+}
+fn player_distance(host:&dyn ClientHost,dim:&str,p:[f64;2])->Option<f64>{
+ let player=host.local_player()?;
+ if player.level(host)?.dimension().id(host)?.as_str()!=dim{return None}
+ horizontal_distance(player.entity().position(host)?,p)
+}
 fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
     // 菜单挂在"正在看的那一维"上：在 Nether 页右键，建的就是下界路点。
     let (dim, mode, layer_y) = {
@@ -3910,6 +3996,7 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         world[1] = tp_y;
     }
     let biome = if local_y_for(host,&dim).is_some(){biome_at(host,world)}else{"—".to_string()};
+    let distance=player_distance(host,&dim,[f64::from(world[0])+0.5,f64::from(world[2])+0.5]);
     *lock(&MENU_HITS) = Vec::new();
     lock(&STATE).menu = Some(Menu {
         world,
@@ -3920,6 +4007,7 @@ fn open_menu(host: &dyn ClientHost, point: [f32; 2]) {
         waypoint: None,
         y_known,
         chunk_range:None,
+        distance,
     });
 }
 
@@ -3987,6 +4075,7 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
         (world[1], false)
     };
     let biome = if local_y_for(host,&dim).is_some(){biome_at(host,world)}else{"—".to_string()};
+    let distance=player_distance(host,&dim,[point.pos[0],point.pos[2]]);
     *lock(&MENU_HITS) = Vec::new();
     lock(&STATE).menu = Some(Menu {
         world,
@@ -3997,6 +4086,7 @@ fn open_waypoint_menu(host: &dyn ClientHost, name: &str, anchor: [f32; 2]) {
         waypoint: Some(point.name.clone()),
         y_known,
         chunk_range:None,
+        distance,
     });
 }
 
@@ -4259,6 +4349,19 @@ pub(crate) fn mouse_pressed(
         event.cancelled=true;return Flow::Cancel;
     }
 
+    {
+      let mut st=lock(&STATE);
+      if let Some(j)=st.jump.as_mut(){
+          layout_jump(j,screen);
+          let outcome=j.widgets.mouse_pressed(host,point,button,event.modifiers);
+          match jump_outcome(j,outcome){
+              DialogAction::Save=>{drop(st);commit_jump(host);}
+              DialogAction::Cancel=>cancel_jump(&mut st,host),
+              DialogAction::Stay=>{}
+          }
+          event.cancelled=true;return Flow::Cancel;
+      }
+    }
     if button==0&&hit(chunk_arm_rect(screen),point)&&lock(&STATE).chunk_armed{
         let mut st=lock(&STATE);st.chunk_armed=false;st.chunk_selection=None;st.drag=None;
         event.cancelled=true;return Flow::Cancel;
@@ -4325,13 +4428,19 @@ pub(crate) fn mouse_pressed(
             if button==0&&hit(nav[1],point){panel_move(ui,ui.shown.max(1)as i32);event.cancelled=true;return Flow::Cancel;}
         }
     }
-    // 右键：直接在这个位置开菜单。
-    if button == 1 {
-        let row=lock(&PANEL_ROWS).iter().find(|(_,r)|hit(*r,point)).map(|(n,_)|n.clone());
-        if let Some(name)=row{open_waypoint_menu(host,&name,point);}
-        else if !(lock(&STATE).list_open&&hit(panel_rect(screen),point)){open_menu(host,point);}
-        event.cancelled = true;
-        return Flow::Cancel;
+    // Right-click on a waypoint opens its menu immediately; otherwise ARM a
+    // drag. Release without movement opens the coordinate menu, actual drag
+    // selects chunks. Do not let right-click bypass start_map_drag.
+    if button==1{
+        let picked=lock(&PANEL_ROWS).iter().find(|(_,r)|hit(*r,point)).map(|(n,_)|n.clone())
+            .or_else(||lock(&MARKS).iter().find(|(_,r)|hit(*r,point)).map(|(n,_)|n.clone()));
+        if let Some(name)=picked{
+            {let mut st=lock(&STATE);st.selected=Some(name.clone());st.drag=None;st.chunk_selection=None;st.chunk_armed=false;}
+            open_waypoint_menu(host,&name,point);
+        }else if !(lock(&STATE).list_open&&hit(panel_rect(screen),point)){
+            start_map_drag(&mut lock(&STATE),point,screen,1);
+        }
+        event.cancelled=true;return Flow::Cancel;
     }
     if button != 0 {
         return Flow::Continue;
@@ -4339,6 +4448,23 @@ pub(crate) fn mouse_pressed(
     if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(13),point){if !cfg::toggle_footsteps(host){say("足迹设置保存失败，已保留原设置");}event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(14),point){panel_blur(host);export::toggle(host);event.cancelled=true;return Flow::Cancel;}
+    if hit(tool_rect(15),point){open_jump(host,screen);event.cancelled=true;return Flow::Cancel;}
+    if hit(tool_rect(16),point){
+        let mut st=lock(&STATE);st.show_waypoints=!st.show_waypoints;
+        if !st.show_waypoints{lock(&MARKS).clear();}
+        event.cancelled=true;return Flow::Cancel;
+    }
+    if hit(tool_rect(17),point){
+        let actual=host.local_player().and_then(|p|Some((p.level(host)?.dimension().id(host)?,p.entity().position(host)?)));
+        let mut st=lock(&STATE);let dim=view_dim_of(&st);
+        if let Some((current,pos))=actual.filter(|(current,_)|*current==dim){
+            if let Some(c)=st.caches.get_mut(&current){
+              c.follow=!c.follow;if c.follow{c.center_x=pos[0];c.center_z=pos[2];c.seeded=true;}
+              st.dirty=true;
+            }
+        }
+        event.cancelled=true;return Flow::Cancel;
+    }
 
     // 右上角一列：关闭、标点列表、回到玩家。
     let side = side_rects(screen);
@@ -4505,28 +4631,30 @@ pub(crate) fn mouse_pressed(
     }
 
     if lock(&STATE).list_open&&hit(panel_rect(screen),point){event.cancelled=true;return Flow::Cancel;}
-    if hit(map_rect(screen), point) {
-        // 0.3.0 在这里的一个表达式里连续 lock 了两次 STATE；wasm 的 Mutex
-        // 不可重入，点任意地图坐标都会直接 panic 并停掉整个模组。
-        // 0.6.3：只记按下点，拖不动地图（地图永远以玩家为中心）。
-        let mut st = lock(&STATE);
-        if button!=0&&button!=1{event.cancelled=true;return Flow::Cancel;}
-        if st.drag.as_ref().is_some_and(|d|d.button!=button as i32){event.cancelled=true;return Flow::Cancel;}
-        let touch_selection=st.chunk_armed&&button==0;
-        let select=button==1||touch_selection;
-        st.chunk_armed=false;st.chunk_selection=None;
-        let chunk=if select{
-            let dim=view_dim_of(&st);
-            st.caches.get(&dim).and_then(|c|chunk_at_view(point,map_rect(screen),c.center_x,c.center_z,c.scale))
-                .map(|corner|ChunkRange{from:corner,to:corner,dim,archive:st.world_key.clone()})
-        }else{None};
-        st.drag = Some(Drag {from:point,moved:false,button:button as i32,chunk,touch_selection});
-        st.selected = None;
-    }
+    start_map_drag(&mut lock(&STATE),point,screen,button as i32);
     event.cancelled = true;
     Flow::Cancel
 }
 
+fn finish_map_drag(st:&mut Maps,point:[f32;2],screen:[f32;2],button:i32)->Option<[f32;2]>{
+ if st.drag.as_ref().is_some_and(|d|d.button!=button){return None}
+ match st.drag.take(){
+  Some(drag) if drag.chunk.is_some()&&(drag.moved||drag.touch_selection)=>{
+    let mut range=drag.chunk.unwrap();let dim=view_dim_of(st);
+    if range.current_for(&dim,&st.world_key){
+      if let Some(c)=st.caches.get(&dim){
+          if let Some(end)=chunk_at_view(point,map_rect(screen),c.center_x,c.center_z,c.scale){range.to=end;}
+      }
+      st.chunk_selection=Some(range.clone());
+      *lock(&MENU_HITS)=Vec::new();
+      st.menu=Some(Menu{world:[0;3],tp_y:0,point,dim,biome:String::new(),waypoint:None,y_known:false,chunk_range:Some(range),distance:None});
+    }
+    None
+  },
+  Some(drag) if !drag.moved=>Some(drag.from),
+  _=>None
+ }
+}
 pub(crate) fn mouse_released(
     host: &dyn ClientHost,
     event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
@@ -4538,6 +4666,7 @@ pub(crate) fn mouse_released(
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
+        if let Some(j)=st.jump.as_mut(){let _=j.widgets.mouse_released(event.button);event.cancelled=true;return Flow::Cancel;}
         if let Some(dialog) = st.dialog.as_mut() {
             let outcome = dialog.widgets.mouse_released(event.button);
             if outcome.handled() {
@@ -4547,30 +4676,7 @@ pub(crate) fn mouse_released(
             return Flow::Cancel;
         }
     }
-    let tap = {
-        let mut st=lock(&STATE);
-        if st.drag.as_ref().is_some_and(|drag|drag.button!=event.button as i32){
-            event.cancelled=true;return Flow::Cancel;
-        }
-        match st.drag.take(){
-            Some(drag) if drag.chunk.is_some()&&(drag.moved||drag.touch_selection)=>{
-                let mut range=drag.chunk.unwrap();let dim=view_dim_of(&st);
-                let screen=[event.screen.rect[2],event.screen.rect[3]];
-                if range.current_for(&dim,&st.world_key){
-                    if let Some(c)=st.caches.get(&dim){
-                        if let Some(end)=chunk_at_view(event.screen.mouse,map_rect(screen),c.center_x,c.center_z,c.scale){range.to=end;}
-                    }
-                    let anchor=event.screen.mouse;
-                    st.chunk_selection=Some(range.clone());
-                    *lock(&MENU_HITS)=Vec::new();
-                    st.menu=Some(Menu{world:[0;3],tp_y:0,point:anchor,dim,biome:String::new(),waypoint:None,y_known:false,chunk_range:Some(range)});
-                }
-                None
-            }
-            Some(drag) if !drag.moved=>Some(drag.from),
-            _=>None,
-        }
-    };
+    let tap=finish_map_drag(&mut lock(&STATE),event.screen.mouse,[event.screen.rect[2],event.screen.rect[3]],event.button as i32);
     // 触屏没有右键：轻点（没拖动）就是原 mod 的长按/右键菜单。
     if let Some(point) = tap {
         open_menu(host, point);
@@ -4587,6 +4693,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
+        if let Some(j)=st.jump.as_mut(){let _=j.widgets.mouse_dragged(host,event.screen.mouse,event.button);event.cancelled=true;return Flow::Cancel;}
         if let Some(dialog) = st.dialog.as_mut() {
             let outcome = dialog.widgets.mouse_dragged(host, event.screen.mouse, event.button);
             if outcome.handled() {
@@ -4644,9 +4751,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     }
     if crate::profiles::scroll([event.screen.rect[2],event.screen.rect[3]],event.scroll[1] as f64){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
-    if lock(&STATE).dialog.is_some() {
-        return Flow::Continue;
-    }
+    {let st=lock(&STATE);if st.dialog.is_some()||st.jump.is_some(){event.cancelled=true;return Flow::Cancel;}}
     if lock(&STATE).drag.as_ref().is_some_and(|d|d.chunk.is_some()){
         event.cancelled=true;return Flow::Cancel;
     }
@@ -4686,6 +4791,18 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
     {
         let mut st = lock(&STATE);
+        if let Some(j)=st.jump.as_mut(){
+            if event.key=="key.keyboard.escape"{cancel_jump(&mut st,host);}
+            else{
+                let outcome=j.widgets.key_pressed(host,event.key,event.modifiers);
+                match jump_outcome(j,outcome){
+                  DialogAction::Save=>{drop(st);commit_jump(host);}
+                  DialogAction::Cancel=>cancel_jump(&mut st,host),
+                  DialogAction::Stay=>{}
+                }
+            }
+            event.cancelled=true;return Flow::Cancel;
+        }
         if let Some(dialog) = st.dialog.as_mut() {
             if event.key == "key.keyboard.escape" {
                 dialog.widgets.set_focus(host,None);st.dialog = None;
@@ -4830,7 +4947,8 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     if crate::profiles::char_typed(host,event.c){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
-    let outcome=if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
+    let outcome=if let Some(j)=st.jump.as_mut(){j.widgets.char_typed(host,event.c)}
+    else if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
     else if st.list_open{drop(st);if let Some(ui)=lock(&PANEL_UI).as_mut(){ui.widgets.char_typed(host,event.c)}else{return Flow::Continue}}
     else{return Flow::Continue};
     if outcome.handled() {
@@ -5281,4 +5399,40 @@ fn chunk_selection_geometry_is_negative_safe_bounded_and_scoped(){
         let [x,y,w,h]=chunk_arm_rect(screen);
         assert!(x>=0.0&&y>=0.0&&x+w<=screen[0]&&y+h<=screen[1]);
     }
+}
+
+#[cfg(test)]
+#[test]fn actual_map_input_arms_right_drag_and_coordinate_jump(){
+ let mut st=Maps{
+    caches:HashMap::new(),current:"minecraft:overworld".into(),tab:0,grid:false,selected:None,drag:None,chunk_selection:None,chunk_armed:false,frames:0,markers:Vec::new(),menu:None,dialog:None,jump:None,info:None,list_open:false,color_mode:0,slime:false,dims:Vec::new(),tab_page:0,dirty:false,recovering:false,storage_blocked:false,save_error:false,flush_cursor:0,world_key:"test-archive".into(),last_death:None,show_waypoints:true,lod_blocks:0.,lod_chunks:0,lod_age:0,notice:None,terrain:Terrain::new()
+ };
+ let dim=st.current.clone();let mut cache=DimCache::for_dim(&dim);cache.center_x=-1.;cache.center_z=-1.;cache.scale=1.;cache.follow=true;st.caches.insert(dim.clone(),cache);
+ let screen=[400.,240.];let area=map_rect(screen);let p=[area[2]*0.5,area[3]*0.5];
+ assert!(start_map_drag(&mut st,p,screen,1));
+ let d=st.drag.as_ref().unwrap();assert_eq!(d.button,1);assert_eq!(d.chunk.as_ref().unwrap().from,[-1,-1]);assert!(!d.moved);
+ assert!(!start_map_drag(&mut st,p,screen,0));
+ assert_eq!(finish_map_drag(&mut st,p,screen,0),None);assert!(st.drag.is_some());
+ assert_eq!(finish_map_drag(&mut st,p,screen,1),Some(p));assert!(st.drag.is_none());assert!(st.menu.is_none());
+ assert!(start_map_drag(&mut st,p,screen,1));st.drag.as_mut().unwrap().moved=true;
+ let end=[p[0]+40.,p[1]+32.];assert_eq!(finish_map_drag(&mut st,end,screen,1),None);
+ assert_eq!(st.chunk_selection.as_ref().unwrap().to,[2,1]);assert!(st.menu.as_ref().unwrap().chunk_range.is_some());
+ st.menu=None;st.chunk_selection=None;
+ st.chunk_armed=true;assert!(start_map_drag(&mut st,p,screen,0));assert!(st.drag.as_ref().unwrap().touch_selection);
+ assert!(!apply_jump(&mut st,"wrong",&dim,[12.,-13.]));assert!(!apply_jump(&mut st,"test-archive","minecraft:the_nether",[12.,-13.]));
+ assert!(apply_jump(&mut st,"test-archive",&dim,[12.5,-13.75]));let c=st.caches.get(&dim).unwrap();
+ assert_eq!([c.center_x,c.center_z],[12.5,-13.75]);assert!(!c.follow);assert!(st.drag.is_none());assert!(st.dirty);
+ assert_eq!(jump_coords(["-29999999.75","0.5"]),Some([-29999999.75,0.5]));
+ assert!(jump_coords(["30000000","0"]).is_none()&&jump_coords(["NaN","0"]).is_none()&&jump_coords(["1","-30000001"]).is_none());
+}
+#[cfg(test)]
+#[test]fn jump_controls_and_distance_menu_fit_compact_screens(){
+ for screen in [[240.,180.],[320.,200.],[1024.,768.]]{
+  let (r,fields,go,cancel)=jump_layout(screen);
+  for b in [r,fields[0],fields[1],go,cancel]{
+   assert!(b[0]>=0.&&b[1]>=0.&&b[2]>0.&&b[3]>0.&&b[0]+b[2]<=screen[0]&&b[1]+b[3]<=screen[1]);
+  }
+  for items in [6,7]{let (header,row,n)=menu_layout(screen[1],items,5);assert!(n>=3);assert!(header+row*items as f32+6.<=screen[1]-12.+0.001);}
+ }
+ assert_eq!(horizontal_distance([0.,80.,0.],[3.,4.]),Some(5.));
+ assert_eq!(horizontal_distance([f64::NAN,0.,0.],[1.,1.]),None);
 }
