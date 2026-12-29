@@ -27,7 +27,7 @@
 //!    只有新露出来的边缘是缺的。0.4.0 的采样点跟着视野中心走，手指一拖整屏的采样点
 //!    都变了，等于每拖一下重新采一遍。
 //! 2. **缩放不用重采**：每个采样间距一层缓存（`DimCache::levels`），缩小时直接从
-//!    细的那层推过来，一个宿主调用都不发；放大时才问宿主补细的。
+//!    细的那层临时绘制，真实采样各层独立记录。
 //! 3. **不再超时被杀**：引擎给每次 hook 100ms（`epoch deadline`），0.4.0 拖动时
 //!    每帧重排整屏队列 + 重画几万个矩形 + 问上千列，直接超预算把模组组停掉。
 //!    这一版队列只在视野挪了 1/4 屏时才重排、不排序（按圈往外生成），
@@ -40,7 +40,7 @@
 //! 所以在下界也能看见主世界的图，跟原 mod 一样。
 #[path = "map_export.rs"]
 mod export;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -71,8 +71,8 @@ pub(crate) const MAP_SCREEN: &str = "nclr_minimap:map";
 /// 0.8.2：256 → 128。0.8.1 的日志里又在拖动地图时撞穿了同一条 100ms 线，
 /// 一帧问的列数直接减半。
 const SCAN_PER_FRAME: usize = 128;
-/// 一帧最多从别的层就地推多少格（纯本地查表，很便宜）。
-const LOCAL_PER_FRAME: usize = 512;
+/// 单帧最多检查多少个待采样格，实际宿主查询另有限额。
+const PENDING_PER_FRAME: usize = 512;
 /// 队列重排的那一帧少问宿主一点，别把 100ms 的预算吃满。
 const SCAN_ON_REBUILD: usize = 32;
 /// 问宿主时一批多少列：批与批之间看一次 `host.millis()`，超时就把剩下的留到下一帧。
@@ -237,6 +237,7 @@ struct Level {
     built_q: i32,
     /// 探过但区块还没加载的网格点：隔一阵再试。
     missing: HashSet<(i32, i32)>,
+    missing_queue: VecDeque<(i32,i32)>,
     /// `missing` 是在玩家站在哪儿的时候记的；走远了就作废重问。
     missing_at: [f64; 2],
     /// 最后一次被用到是第几帧（层数超了按它淘汰）。
@@ -262,11 +263,28 @@ impl Level {
             built_step: 0.0,
             built_q: -1,
             missing: HashSet::new(),
+            missing_queue: VecDeque::new(),
             missing_at: [f64::MIN; 2],
             used: 0,
             band_y: i32::MIN,
             repack: 0,
         }
+    }
+
+    fn mark_missing(&mut self,k:(i32,i32)){
+        if self.missing.len()<MISSING_CAP&&self.missing.insert(k){self.missing_queue.push_back(k);}
+    }
+    fn clear_missing(&mut self){self.missing.clear();self.missing_queue.clear();}
+    // Retry in FIFO order, not hash-table iteration order. If a failed
+    // native probe requeues its cell, other pending cells still get a turn.
+    fn take_missing(&mut self,budget:usize)->Vec<(i32,i32)>{
+        let mut out=Vec::with_capacity(budget);
+        for _ in 0..budget.saturating_mul(4){
+            if out.len()>=budget{break}
+            let Some(k)=self.missing_queue.pop_front()else{break};
+            if self.missing.remove(&k)&&!recorded_sample(self,k){out.push(k);}
+        }
+        out
     }
 
     /// 洞穴带跟着人上下走：人换了高度，之前"这几格是空气"的结论只对旧高度成立，
@@ -293,7 +311,7 @@ impl Level {
         self.disk_seen.clear();self.disk_retry.clear();
         self.pending.clear();
         self.cursor = 0;
-        self.missing.clear();
+        self.clear_missing();
         self.built_cols = -1;
         self.built_rows = -1;
         self.built_q = -1;
@@ -936,7 +954,13 @@ fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_so
  let mut l=Level::new();let a=(1,2);let b=(2,2);let c=(3,2);
  l.cells.insert(a,Cell{color:0xff223344,..Cell::default()});l.cells.insert(b,Cell::default());
  assert!(recorded_sample(&l,a));assert!(!recorded_sample(&l,b));assert!(!recorded_sample(&l,c));
- l.missing.extend([a,b,c]);let mut retry:Vec<_>=l.missing.iter().filter(|k|!recorded_sample(&l,**k)).copied().collect();retry.sort();assert_eq!(retry,vec![b,c]);
+ for k in [a,b,c]{l.mark_missing(k)}
+ assert_eq!(l.take_missing(1),vec![b]);l.mark_missing(b);
+ assert_eq!(l.take_missing(1),vec![c]);l.mark_missing(c);
+ assert_eq!(l.take_missing(1),vec![b]);assert_eq!(l.take_missing(1),vec![c]);
+ assert!(l.missing.is_empty()&&l.missing_queue.is_empty());
+ l.mark_missing(b);l.mark_missing(b);assert_eq!(l.missing_queue.len(),1);
+ l.clear_missing();assert!(l.take_missing(32).is_empty());
 }
 
 #[test]fn recording_settings_are_independent(){
@@ -2102,8 +2126,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // reuse the previous batch instead of starting disk IO while moving.
     if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
         let world_key=st.world_key.clone();let frame=st.frames;
-        let alternate=if q<=2{1}else if q<=8{4}else{16};
-        let read_key=if frame%3==0&&alternate!=q{(alternate,layer_key.1,layer_key.2)}else{layer_key};
+        let read_key=(restore_quantum(q,frame),layer_key.1,layer_key.2);
         restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),read_key,cx,cz,step,cols,rows,frame,1);
     }
     // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
@@ -2244,7 +2267,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             let mut filled = 0usize;
             // 0.8.6：拖动中隔一格取样、一格画两格，成本降到 1/4。
             let stride: i32 = if dragging { 2 } else { 1 };
-            if let Some(level) = level {
+            if level.is_some() || !others.is_empty() {
                 for row in (0..rows).step_by(stride as usize) {
                     // 0.16.0：每个格子的世界坐标按「格子中心 → 屏幕像素 → 世界坐标」反算，
                     // 和玩家/标点/鼠标用的映射 mx/my/scale 完全同一套，不再用 cols×cell 居中，
@@ -2260,7 +2283,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                         let wx = cx + (cx_px - mx as f64) * scale;
                         let gx = grid(wx, q);
                         // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
-                        let color = level.cells.get(&(gx,gz)).filter(|c|c.color!=0).copied()
+                        let color = level.and_then(|l|l.cells.get(&(gx,gz))).filter(|c|c.color!=0).copied()
                             .or_else(||resolve_local(&cache.levels,&others,q,(gx,gz)))
                             .map_or(0,|found|mode_cell_color(&found,color_mode));
                         if color != 0 {
@@ -2781,59 +2804,18 @@ fn scan(
             false
         }
     };
-    // 2) 区块没加载的网格点：每 RETRY_EVERY 帧再试一小批（玩家走近了区块才会来）。
+    // 2) Retry unloaded cells fairly; failures return to the tail.
     if frame % RETRY_EVERY == 0 {
-        let retry: Vec<(i32, i32)> = match cache.levels.get(&key) {
-            Some(level) => level.missing.iter().filter(|k|!recorded_sample(level,**k)).take(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND}).copied().collect(),
-            None => Vec::new(),
-        };
-        if !retry.is_empty() {
-            if let Some(level) = cache.levels.get_mut(&key) {
-                for grid_key in &retry {
-                    level.missing.remove(grid_key);
-                }
-                probe_host(level, host, world, key, &retry, band);
-            }
+        if let Some(level)=cache.levels.get_mut(&key) {
+            let retry=level.take_missing(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND});
+            if !retry.is_empty(){probe_host(level,host,world,key,&retry,band);}
         }
     }
-    // 3) 队首一批：先看别的层有没有现成的（缩放来回切时一个宿主调用都不用发）。
-    let budget = if rebuilt {
-        SCAN_ON_REBUILD
-    } else {
-        SCAN_PER_FRAME
-    };
-    // 同一层高下别的采样间距，由细到粗排好：细的那层最准，优先用它推。
-    let mut others: Vec<LevelKey> = cache
-        .levels
-        .keys()
-        .copied()
-        .filter(|other| other.1 == key.1 && other.2 == key.2 && other.0 != q)
-        .collect();
-    others.sort_unstable();
-    let keys: Vec<(i32, i32)> = match cache.levels.get(&key) {
-        Some(level) => {
-            let end = (level.cursor + LOCAL_PER_FRAME).min(level.pending.len());
-            level.pending[level.cursor..end].to_vec()
-        }
-        None => Vec::new(),
-    };
-    let mut local: Vec<((i32, i32), Cell)> = Vec::new();
-    let mut ask: Vec<(i32, i32)> = Vec::new();
-    let mut processed = 0usize;
-    for grid_key in &keys {
-        // A disk tile may have loaded after the pending list was built. New
-        // acquisition must not turn a known pixel into an implicit refresh.
-        if cache.levels.get(&key).is_some_and(|level|recorded_sample(level,*grid_key)){processed+=1;continue}
-        if let Some(cell) = resolve_local(&cache.levels, &others, q, *grid_key) {
-            local.push((*grid_key, cell));
-            processed += 1;
-        } else if ask.len() < budget {
-            ask.push(*grid_key);
-            processed += 1;
-        } else {
-            break;
-        }
-    }
+    // 3) Only genuine samples of this resolution enter its archive.
+    // Other resolutions are a display fallback, never a new observation.
+    let budget=if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
+    let (ask,offsets,processed)=cache.levels.get(&key).map_or_else(
+        ||(Vec::new(),Vec::new(),0),|level|plan_acquisition(level,budget));
     // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
     //     0.6.0 是一次性把 448 列全交给 `client_surface_heights`，再逐列探三格，
     //     大范围加载时一帧就过 100ms（日志第 227 行）。现在每批 16 列、累计 8ms 就停手，
@@ -2852,19 +2834,56 @@ fn scan(
             }
         }
     }
-    // 这一帧没问到的列，游标不能往前走，否则它们会被跳过（看上去永远是空洞）。
-    processed = processed.saturating_sub(ask.len() - asked);
-    let Some(level) = cache.levels.get_mut(&key) else {
-        return (0, 0);
-    };
-    for (grid_key, cell) in local {
-        insert_cell(level, key, grid_key, cell);
-    }
-    level.cursor += processed;
+    // Time-limited native calls can stop halfway through a sparse batch.
+    // Advance only to the first unasked cell, even if already-known cells
+    // were interleaved with the pending requests.
+    let processed=acquisition_advance(&offsets,processed,asked);
+    let Some(level)=cache.levels.get_mut(&key)else{return(0,0)};
+    level.cursor=level.cursor.saturating_add(processed).min(level.pending.len());
     if level.cells.len() > MAX_CELLS_PER_LEVEL {
         trim_tiles(level,grid(cx,q),grid(cz,q));
     }
     (level.remaining(), level.pending.len())
+}
+
+fn plan_acquisition(level:&Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize){
+    let start=level.cursor.min(level.pending.len());
+    let end=start.saturating_add(PENDING_PER_FRAME).min(level.pending.len());
+    let mut ask=Vec::with_capacity(budget);
+    let mut offsets=Vec::with_capacity(budget);
+    let mut processed=0;
+    for (i,&k) in level.pending[start..end].iter().enumerate(){
+        if level.cells.contains_key(&k){processed=i+1;continue}
+        if ask.len()>=budget{break}
+        ask.push(k);offsets.push(i);processed=i+1;
+    }
+    (ask,offsets,processed)
+}
+fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
+    offsets.get(asked).copied().unwrap_or(processed)
+}
+
+#[test]fn cross_resolution_fallback_is_not_a_recorded_observation_and_budget_does_not_skip(){
+    let mut coarse=Level::new();
+    let coarse_key=(16,0,0);let fine_key=(1,0,0);
+    insert_cell(&mut coarse,coarse_key,(0,0),Cell{color:0xff992211,..Cell::default()});
+    let mut levels=HashMap::new();levels.insert(coarse_key,coarse);
+    let mut fine=Level::new();
+    fine.pending=vec![(1,0),(2,0),(3,0),(4,0),(5,0),(6,0)];
+    insert_cell_inner(&mut fine,fine_key,(3,0),Cell{color:0xff112299,..Cell::default()},false);
+    insert_cell_inner(&mut fine,fine_key,(5,0),Cell{color:0xff112299,..Cell::default()},false);
+    assert!(resolve_local(&levels,&[coarse_key],1,(1,0)).is_some());
+    let(ask,offsets,processed)=plan_acquisition(&fine,3);
+    assert_eq!(ask,vec![(1,0),(2,0),(4,0)]);
+    assert_eq!(offsets,vec![0,1,3]);
+    assert_eq!(processed,5);
+    assert_eq!(acquisition_advance(&offsets,processed,0),0);
+    assert_eq!(acquisition_advance(&offsets,processed,1),1);
+    assert_eq!(acquisition_advance(&offsets,processed,2),3);
+    assert_eq!(acquisition_advance(&offsets,processed,3),5);
+    assert!(fine.dirty_cells.is_empty()&&!fine.cells.contains_key(&(1,0)));
+    fine.cursor=acquisition_advance(&offsets,processed,1);
+    assert_eq!(plan_acquisition(&fine,3).0,vec![(2,0),(4,0),(6,0)]);
 }
 
 /// 按当前视野重排队列：从玩家脚下那一格开始，一圈一圈往外生成，缺的才入队。
@@ -2885,7 +2904,7 @@ fn rebuild_pending(
 ) {
     // 玩家走远了：原先"没加载"的那些列可能已经加载了，全部重新排队。
     if (cam_x - level.missing_at[0]).abs() + (cam_z - level.missing_at[1]).abs() > 24.0 {
-        level.missing.clear();
+        level.clear_missing();
         level.missing_at = [cam_x, cam_z];
     }
     let half_w = cols as f64 * step * 0.5;
@@ -2996,23 +3015,18 @@ fn probe_host(
     }
     let columns: Vec<(i32, i32)> = need.iter().map(|(gx, gz)| (*gx * q, *gz * q)).collect();
     let Ok(columns) = host.client_surface_columns(&columns, Heightmap::WorldSurface) else {
-        // 拿不到高度（没有世界）：当"没加载"处理，保证队列能往前走。
-        for grid_key in need {
-            if level.missing.len() < MISSING_CAP {
-                level.missing.insert(*grid_key);
-            }
-        }
+        for &k in need{level.mark_missing(k);}
         return;
     };
+    // A partial native response is not an authoritative empty column.
+    if columns.len()!=need.len(){for &k in need{level.mark_missing(k);}return;}
     // 0.3.x 每探一格都要 host.block_states() 一次；这里整个批次只开一次。
     let states = host.block_states();
     for ((gx, gz), column) in need.iter().zip(columns) {
         let (wx, wz) = (*gx * q, *gz * q);
         let Some(column) = column else {
             // 区块还没加载：记下来，隔一阵再试。
-            if level.missing.len() < MISSING_CAP {
-                level.missing.insert((*gx, *gz));
-            }
+            level.mark_missing((*gx,*gz));
             continue;
         };
         let top = column.height;
@@ -3021,10 +3035,10 @@ fn probe_host(
             column_color(host, world, &states, wx, wz, top, band)
         } else {
             // Y 层切片：只看这一层这一个方块。空气没地图色 → 这一格是空的（矿洞）。
-            let color = world
-                .block_state(host, [wx, layer_y, wz])
-                .map(|state| map_rgb(&states, state))
-                .unwrap_or(0);
+            let Some(state)=world.block_state(host,[wx,layer_y,wz]) else {
+                level.mark_missing((*gx,*gz));continue;
+            };
+            let color=map_rgb(&states,state);
             (color, layer_y)
         };
         // 洞穴带里 `top` 存"取到色的那一格"而不是屋顶：明暗靠邻格高差算，
@@ -3083,7 +3097,7 @@ fn cave_window(y:i32,min:i32,height:i32)->Option<(i32,i32)>{
     (start>=stop).then_some((start,stop))
 }
 fn mark_cave_missing(level:&mut Level,need:&[(i32,i32)]){
-    for &k in need{if level.missing.len()<MISSING_CAP{level.missing.insert(k);}}
+    for &k in need{level.mark_missing(k);}
 }
 /// A maximum of eight columns and sixteen Y values per native read, plus
 /// one actual underground biome and two light reads per discovered floor.
@@ -5236,6 +5250,18 @@ fn defer_disk_tile(level:&mut Level,tile:(i32,i32),now:u64){
  }
  level.disk_retry.insert(tile,now.saturating_add(2000));
 }
+fn restore_quantum(q:i32,frame:u64)->i32{
+ if frame%3!=0{return q}
+ let candidates=[1,4,16];
+ let mut available=candidates.into_iter().filter(|n|*n!=q);
+ let count=if candidates.contains(&q){2}else{3};
+ available.nth(((frame/3)%count)as usize).unwrap_or(q)
+}
+#[test]fn archive_restore_can_read_other_background_resolutions_when_zoomed_in(){
+ assert_eq!([0,1,2,3,4,5].map(|f|restore_quantum(1,f)),[4,1,1,16,1,1]);
+ assert_eq!([0,3,6,9].map(|f|restore_quantum(7,f)),[1,4,16,1]);
+ assert_eq!([0,3].map(|f|restore_quantum(16,f)),[1,4]);
+}
 fn disk_tile_ready(level:&Level,tile:(i32,i32),now:u64)->bool{
  !level.disk_seen.contains(&tile)&&level.disk_retry.get(&tile).is_none_or(|&until|now>=until)
 }
@@ -5279,7 +5305,9 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  let cache=st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
  if !cache.seeded{cache.center_x=pos[0];cache.center_z=pos[2];cache.seeded=true;}
  cache.cave.observe(Some(pos[1]));
- let q=if refresh{1}else if frame%80==0{16}else if frame%20==0{4}else{1};let key=cache.cave.key(q);let prior_q=cache.q;
+ let prior_q=cache.q;
+ let q=if refresh{if (frame/20)%2==1{prior_q.clamp(1,4096)}else{1}}else if frame%80==0{16}else if frame%20==0{4}else{1};
+ let key=cache.cave.key(q);
  // Same layer key as the fullscreen renderer. In particular a fixed layer
  // remains fixed; moving in another dimension cannot relabel these samples.
  let cave=roofed(&dim)&&cache.cave.mode==0;
@@ -5287,9 +5315,9 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  if explore{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
  // explored world. Only ask the host about already loaded chunks.
- if refresh&&q==1{
+ if refresh{
     if let Some(level)=cache.levels.get_mut(&key){
-        let gx=grid(pos[0],1);let gz=grid(pos[2],1);let n=(frame/20) as i32;
+        let gx=grid(pos[0],q);let gz=grid(pos[2],q);let n=(frame/20) as i32;
         let cells:Vec<_>=(0..if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN as i32}else{16}).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|recorded_sample(level,*k)).collect();
         if !cells.is_empty(){probe_host(level,host,&world,key,&cells,if cave{Some(pos[1].floor()as i32)}else{None});}
     }

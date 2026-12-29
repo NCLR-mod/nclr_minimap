@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.5"
-description = "0.27.5：修复长时间探索后历史地图读取停滞、地形刷新和拖动方向。"
+version = "0.27.6"
+description = "0.27.6：修复缩放跨层错误记录、时间预算漏采与未加载区块重试。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "8ea73a63b07d7452754135eac05c40b7195455e1a16f77b3504ac79ce43a766675719c7b54595ad3268c5873c76b38cce6e8fc1c3782bee691cbb41e9cc2fc69"
+sha512 = "164fa30dae401c1e65ea653cbfda5e246729e9f0b64738185798d6ef40a92770f6e5255e0caf8c783e03ed04e41e9f05b9c28e4a5199fdcbe5c094f3051e7e0d"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
