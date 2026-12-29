@@ -178,7 +178,7 @@ pub(crate) fn draw(host: &dyn ClientHost, draw_ctx: &mut dyn DrawContext) {
 
     // 2) 路点：Xaero 小地图上是 9px 高彩色矩形 + 白字首字母（90% 不透明度）。
     if cfg.footsteps {
-        if let Some(archive)=crate::map::cached_archive(){
+        if let Some(archive)=crate::map::cached_archive(host){
             crate::footsteps::draw(batch,&archive,&camera.dimension,(0,0),host.millis(),[x+4.,y+4.,size-8.,size-8.],round.then_some(([cx,cy],radius as f32)),|p|{
                 let dx=(p[0]-camera.position[0])/bpp;let dz=(p[2]-camera.position[2])/bpp;
                 let (tx,ty)=project_texel(dx,dz,camera.yaw,cfg.rotate);[cx+(tx*hud_scale)as f32,cy+(ty*hud_scale)as f32]

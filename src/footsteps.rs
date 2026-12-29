@@ -37,7 +37,7 @@ pub(crate) fn tick(host:&dyn ClientHost){
  let Some(archive)=crate::map::confirmed_archive(host)else{pause();return};
  let Some(p)=host.local_player()else{pause();return};
  let Some(level)=p.level(host)else{pause();return};
- let Some(dim)=level.dimension().id(host)else{pause();return};
+ let Some(dim)=level.dimension().id(host)else{pause();return};if dim!=crate::profiles::recording_dim(host){pause();return}
  let Some(pos)=p.entity().position(host)else{pause();return};
  let _=lock().observe(&archive,p.uuid(),&dim,pos,host.millis());
 }

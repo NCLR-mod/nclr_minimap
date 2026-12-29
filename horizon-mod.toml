@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.25.0"
-description = "0.25.0：Xaero 式整张已探索地图 PNG 导出，保留分维度足迹与路点。"
+version = "0.26.0"
+description = "0.26.0：逐维度记忆地图档案并安全手动确认，保留整图导出和原存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "0afa1e2f416f24ffbdfa490f5dbcc0f7ebe0d53e0510774945a57fac33a7f5f60dfdab0e1dcfef89ccdfe7145e50e2344e69d7925bf215f1ba195a11c443484b"
+sha512 = "8712bf2c648e14886469d2b8ade44ed620fb4ee18bb80c77818e3f68875adb43723c606cf691c05e2a0e160b01b8b66a4e4c5b75eef1cd21a3a5daead2b3b3ec"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

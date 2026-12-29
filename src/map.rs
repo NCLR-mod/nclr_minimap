@@ -1637,16 +1637,16 @@ fn finish_recovery(host:&dyn ClientHost){
     if ok{st.recovering=false;st.dirty=false;}
 }
 // Called by lifecycle hooks even if the full-screen map was never opened.
-pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){export::cancel();let _=checkpoint_active(host);}
+pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){cancel_world_actions();let _=checkpoint_active(host);}
 pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{export::cancel();checkpoint_active(host)}
 
 pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
     let key=compute_world_key(host);let st=lock(&STATE);
     (!key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering).then_some(key)
 }
-pub(crate) fn cached_archive()->Option<String>{
-    let st=lock(&STATE);
-    (!st.world_key.is_empty()&&!st.storage_blocked&&!st.recovering&&!st.save_error).then(||st.world_key.clone())
+pub(crate) fn cached_archive(host:&dyn ClientHost)->Option<String>{
+    let key=compute_world_key(host);let st=lock(&STATE);
+    (!key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering&&!st.save_error).then(||st.world_key.clone())
 }
 fn world_ready(host:&dyn ClientHost)->bool{confirmed_archive(host).is_some()}
 fn cancel_world_actions(){
@@ -1856,7 +1856,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     *lock(&LAST_SCREEN) = screen;
     if !world_ready(host){
         draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
-        let hint=if crate::profiles::needs_choice(host){"请选择此服务器的地图档案，确认前不会记录地形"}else if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
+        let hint=if crate::profiles::needs_choice(host){"请选择当前维度的地图档案，确认前不会记录地形"}else if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
         draw.text(hint,[(screen[0]-draw.text_width(hint))*0.5,screen[1]*0.5],GOLD,true);
         let close=side_rects(screen)[0];let _=draw.widget_button(close,&Text::literal("关闭"),true,false);
         let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,false);
@@ -1868,6 +1868,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let Some(camera) = host.camera() else {
         return;
     };
+    if camera.dimension!=crate::profiles::recording_dim(host){return}
     let cfg = cfg::cfg();
     let area = map_rect(screen);
     let [rx, ry, rw, rh] = area;
@@ -1944,7 +1945,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let player = host.local_player();
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
-            Some(level) => scan(
+            Some(level) if level.dimension().id(host).as_deref()==Some(view_dim.as_str()) => scan(
                 st.caches.get_mut(&view_dim).unwrap(),
                 host,
                 &level,
@@ -1961,7 +1962,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                 frame,
                 dragging,
             ),
-            None => (0, 0),
+            _ => (0, 0),
         }
     } else {
         (0, 0)
@@ -2417,6 +2418,15 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let _=draw.widget_button(tool_rect(13),&Text::literal("足迹"),true,cfg.footsteps);
     let exporting=export::active();
     let _=draw.widget_button(tool_rect(14),&Text::literal(if exporting{"取消"}else{"导出"}),true,exporting);
+    // Offline dimension tabs are historical views of the currently selected
+    // archive, not permission to record to a different dimension's archive.
+    if let Some(name)=crate::profiles::display_name(host){
+        let prefix=if live{"记录档案: "}else{"浏览档案: "};
+        let mut title=format!("{prefix}{name}");
+        let max=(screen[0]-132.).max(0.);
+        while !title.is_empty()&&draw.text_width(&title)>max{title.pop();}
+        if title.len()>prefix.len(){draw.text(&title,[126.,92.],GOLD,true);}
+    }
     if slime_now {
         let rect = slime_rect();
         draw.fill([rect[0] + 2.0, rect[1] + rect[3] - 3.0, rect[2] - 4.0, 2.0], 0xFF_55_DD_55);
@@ -4828,7 +4838,7 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
 }
 fn background_map(host:&dyn ClientHost,frame:u64){
  let Some(p)=host.local_player()else{return};let Some(world)=p.level(host)else{return};
- let Some(dim)=world.dimension().id(host)else{return};let Some(pos)=p.entity().position(host)else{return};
+ let Some(dim)=world.dimension().id(host)else{return};if dim!=crate::profiles::recording_dim(host){return}let Some(pos)=p.entity().position(host)else{return};
  if pos.iter().any(|x|!x.is_finite()){return}
  let mut st=lock(&STATE);if st.world_key.is_empty(){return}
  trim_global(&mut st);if cell_count(&st)>MAX_RAM_CELLS||dirty_pixels(&st.caches)>=BACKPRESSURE_CELLS{return}
