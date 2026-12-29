@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.4"
-description = "0.27.4：原版临时路点、独立存档与永久保存转换，保留旧存档。"
+version = "0.27.5"
+description = "0.27.5：修复长时间探索后历史地图读取停滞、地形刷新和拖动方向。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "9b7539258ac847e9fc7d481537a1c2d823acd935fd057d304fb7f07ff44ffe1019aa5fab892f4b7d2493bc6448e302fa1ed9503fd24c04bf0981249a134ca2b9"
+sha512 = "8ea73a63b07d7452754135eac05c40b7195455e1a16f77b3504ac79ce43a766675719c7b54595ad3268c5873c76b38cce6e8fc1c3782bee691cbb41e9cc2fc69"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

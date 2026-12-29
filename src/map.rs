@@ -41,7 +41,7 @@
 #[path = "map_export.rs"]
 mod export;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use mod_api::client::hud_layout::{Blend, PoseOp};
@@ -181,7 +181,7 @@ const MENU_ACTIONS_WAYPOINT: [u8; 8] = [8, 3, 2, 5, 6, 7, 12, 4];
 const MENU_ITEMS_TEMPORARY:[&str;9]=["定位到标点（不传送）","传送到这里","传送到对应维度","编辑标点","切换标点图标","分享标点到聊天栏","禁用标点","保存为永久标点","删除临时标点"];
 const MENU_ACTIONS_TEMPORARY:[u8;9]=[8,3,2,5,6,7,12,14,4];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Cell {
     /// 有颜色的那一格的高度。
     y: i32,
@@ -214,7 +214,11 @@ struct Marker {
 /// 格子键是**网格下标**，世界坐标 = 下标 × 间距。采样点钉在世界坐标的整数倍上，
 /// 所以平移地图不会让已经采过的列失效——0.4.0 的采样点跟着视野中心走，
 /// 手指一拖整屏的采样点全变了，等于每拖一下都要重新采一遍。
+static LEVEL_GENERATION:AtomicU32=AtomicU32::new(1);
 struct Level {
+    generation:u32,
+    revision:u64,
+    disk_retry:HashMap<(i32,i32),u64>,
     cells: HashMap<(i32, i32), Cell>,
     dirty_tiles:HashSet<(i32,i32)>,
     dirty_cells:HashSet<(i32,i32)>,
@@ -246,6 +250,7 @@ struct Level {
 impl Level {
     fn new() -> Self {
         Self {
+            generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,disk_retry:HashMap::new(),
             cells: HashMap::new(),
             dirty_tiles:HashSet::new(),dirty_cells:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
@@ -273,7 +278,7 @@ impl Level {
         self.band_y = band;
         let before = self.cells.len();
         self.cells.retain(|_, cell| cell.color != 0);
-        before != self.cells.len()
+        let changed=before!=self.cells.len();if changed{self.revision=self.revision.wrapping_add(1);}changed
     }
 
     /// 队里还剩多少列没采。
@@ -283,7 +288,9 @@ impl Level {
 
     /// 整个作废（格子太多时用）：下次按当前视野重排。
     fn clear(&mut self) {
-        self.cells.retain(|k,_|self.dirty_cells.contains(k));
+        let before=self.cells.len();self.cells.retain(|k,_|self.dirty_cells.contains(k));
+        if before!=self.cells.len(){self.revision=self.revision.wrapping_add(1);}
+        self.disk_seen.clear();self.disk_retry.clear();
         self.pending.clear();
         self.cursor = 0;
         self.missing.clear();
@@ -387,10 +394,16 @@ struct Terrain {
     filled: usize,
     /// 画的时候缓存里有多少格。
     cells: usize,
+    versions:Vec<(LevelKey,u32,u64)>,
     /// 第几帧画的。
     built: u64,
 }
 
+fn terrain_translation(center:[f64;2],origin:[f64;2],scale:f64)->[i32;2]{
+    if !scale.is_finite()||scale<=0.{return [0,0]}
+    // Moving the map camera east moves the already-rendered terrain west.
+    [((origin[0]-center[0])/scale).round()as i32,((origin[1]-center[1])/scale).round()as i32]
+}
 impl Terrain {
     fn new() -> Self {
         Self {
@@ -401,7 +414,7 @@ impl Terrain {
             orig: [0.0, 0.0],
             shift: [0, 0],
             filled: 0,
-            cells: 0,
+            cells: 0,versions:Vec::new(),
             built: 0,
         }
     }
@@ -1607,6 +1620,7 @@ impl<'a> CacheReader<'a> {
 
 fn recompute_shading(level: &mut Level, key: LevelKey) {
     let keys: Vec<(i32, i32)> = level.cells.keys().copied().collect();
+    let mut changed=false;
     for grid_key in keys {
         let Some(cell) = level.cells.get(&grid_key).copied() else {
             continue;
@@ -1616,9 +1630,10 @@ fn recompute_shading(level: &mut Level, key: LevelKey) {
         }
         let shade = shade_of(level, key, grid_key, cell.y, cell.top);
         if let Some(target) = level.cells.get_mut(&grid_key) {
-            target.shaded = shade_color(cell.color, shade);
+            let shaded=shade_color(cell.color,shade);changed|=target.shaded!=shaded;target.shaded=shaded;
         }
     }
+    if changed{level.revision=level.revision.wrapping_add(1);}
 }
 
 // Version 3 is a bounded, atomic write-ahead checkpoint, not a lossy terrain
@@ -2186,6 +2201,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let mut others:Vec<_>=cache.levels.keys().filter(|k|k.1==layer_key.1&&k.2==layer_key.2&&**k!=layer_key).copied().collect();
         others.sort_unstable_by_key(|v|v.0);
         let count=level.map_or(0,|level|level.cells.len())+others.iter().filter_map(|k|cache.levels.get(k)).map(|l|l.cells.len()).sum::<usize>();
+        let mut versions=Vec::with_capacity(others.len()+1);
+        if let Some(l)=level{versions.push((layer_key,l.generation,l.revision));}
+        for k in &others{if let Some(l)=cache.levels.get(k){versions.push((*k,l.generation,l.revision));}}
         let same_view = terrain.dim == view_dim && terrain.key == key;
         // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
         // 现成批次直接平移就够，一次拖动不再重排十几万格（这是 0.8.3 还在崩的原因）。
@@ -2199,7 +2217,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             } else {
                 !repacked_now || terrain.batch.is_empty()
             }
-        } else if same_view && terrain.cells == count {
+        } else if same_view && terrain.cells == count && terrain.versions == versions {
             false
         } else if dragging {
             // 0.8.6：拖动中不再只平移（那样拖过原屏幕就是一片空白，很难受），
@@ -2284,21 +2302,20 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             terrain.orig = [cx, cz];
             terrain.shift = [0, 0];
             terrain.filled = filled;
-            terrain.cells = count;
+            terrain.cells = count;terrain.versions=versions;
             terrain.built = *frames;
         } else if same_shape {
             // 只是平移：把整份批次的坐标挪一下。合并后的矩形一般两万条上下，
             // 纯加法，比重新扫十八万格便宜两个数量级，拖动也就跟得上手指。
-            let want_x = ((cx - terrain.orig[0]) / scale).round() as i32;
-            let want_y = ((cz - terrain.orig[1]) / scale).round() as i32;
-            let (dx, dy) = (want_x - terrain.shift[0], want_y - terrain.shift[1]);
+            let [want_x,want_y]=terrain_translation([cx,cz],terrain.orig,scale);
+            let (dx,dy)=(want_x.saturating_sub(terrain.shift[0]),want_y.saturating_sub(terrain.shift[1]));
             if dx != 0 || dy != 0 {
                 for item in terrain.batch.iter_mut() {
                     if let GuiDraw::Fill { x0, y0, x1, y1, .. } = item {
-                        *x0 += dx;
-                        *x1 += dx;
-                        *y0 += dy;
-                        *y1 += dy;
+                        *x0=x0.saturating_add(dx);
+                        *x1=x1.saturating_add(dx);
+                        *y0=y0.saturating_add(dy);
+                        *y1=y1.saturating_add(dy);
                     }
                 }
                 terrain.shift = [want_x, want_y];
@@ -3130,7 +3147,7 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
     if observed && cell.color!=0&&(was_legacy||level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light)){
         level.dirty_cells.insert(key);level.dirty_tiles.insert(tile_of(key));
     }else if !observed && was_legacy{level.dirty_cells.remove(&key);}
-    level.cells.insert(key, cell);
+    let mut changed=level.cells.insert(key,cell)!=Some(cell);
     for neighbour in [(key.0, key.1 + 1), (key.0 + 1, key.1)] {
         let Some(other) = level.cells.get(&neighbour) else {
             continue;
@@ -3141,9 +3158,10 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
         }
         let shade = shade_of(level, layer, neighbour, y, top);
         if let Some(other) = level.cells.get_mut(&neighbour) {
-            other.shaded = shade_color(color, shade);
+            let shaded=shade_color(color,shade);changed|=other.shaded!=shaded;other.shaded=shaded;
         }
     }
+    if changed{level.revision=level.revision.wrapping_add(1);}
 }
 
 /// 明暗：北、西两个邻格的高差 + 高度哈希的伪随机微扰（网格下标作键，邻格就是 ±1）。
@@ -5116,6 +5134,7 @@ fn tile_decode(bytes:&[u8],tile:(i32,i32))->Option<HashMap<(i32,i32),Cell>>{
   let k=(tile.0.checked_mul(TILE_EDGE)?.checked_add(i%TILE_EDGE)?,tile.1.checked_mul(TILE_EDGE)?.checked_add(i/TILE_EDGE)?);
   let u=|i:usize|u32::from_le_bytes(row[i..i+4].try_into().unwrap());
   let c=Cell{y:u(2)as i32,top:u(6)as i32,color:u(10),shaded:0,biome:u(14),sky_light:row[18].min(15),block_light:row[19].min(15)};
+  if k.0.abs_diff(0)>30_001_000||k.1.abs_diff(0)>30_001_000||c.y.abs_diff(0)>100_000||c.top.abs_diff(0)>100_000{return None}
   if c.color!=0&&cells.insert(k,c).is_some(){return None}
  }Some(cells)
 }
@@ -5184,9 +5203,41 @@ fn trim_tiles(level:&mut Level,gx:i32,gz:i32){
  let mut remove=HashSet::new();let mut keep=level.cells.len();
  for(t,n)in candidates{if keep<=MAX_CELLS_PER_LEVEL*3/4{break}remove.insert(t);keep=keep.saturating_sub(n);}
  if remove.is_empty(){return}
- level.cells.retain(|&k,_|!remove.contains(&tile_of(k)));
- level.legacy_cells.retain(|&k|!remove.contains(&tile_of(k)));
- level.disk_seen.retain(|t|!remove.contains(t));level.pending.clear();level.cursor=0;level.built_cols=-1;
+ evict_clean_regions(level,&remove);
+}
+fn evict_clean_regions(level:&mut Level,remove:&HashSet<(i32,i32)>){
+ let old=level.cells.len();
+ level.cells.retain(|&k,_|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
+ level.legacy_cells.retain(|&k|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
+ level.disk_seen.retain(|t|!remove.contains(t)||level.dirty_tiles.contains(t));
+ if level.cells.len()!=old{level.revision=level.revision.wrapping_add(1);level.pending.clear();level.cursor=0;level.built_cols=-1;}
+}
+fn region_distance(a:(i32,i32),b:(i32,i32))->i128{
+ let dx=i128::from(a.0)-i128::from(b.0);let dz=i128::from(a.1)-i128::from(b.1);dx*dx+dz*dz
+}
+fn make_room_for_tile(level:&mut Level,incoming:(i32,i32),center:(i32,i32),need:usize)->bool{
+ let overflow=level.cells.len().saturating_add(need).saturating_sub(MAX_CELLS_PER_LEVEL);
+ if overflow==0{return true}
+ let incoming_distance=region_distance(incoming,center);
+ let mut counts=HashMap::<(i32,i32),usize>::new();
+ for &k in level.cells.keys(){let t=tile_of(k);if t!=incoming&&!level.dirty_tiles.contains(&t)&&region_distance(t,center)>incoming_distance{*counts.entry(t).or_default()+=1;}}
+ let mut candidates:Vec<_>=counts.into_iter().collect();
+ candidates.sort_unstable_by_key(|(t,_)|std::cmp::Reverse((region_distance(*t,center),*t)));
+ let mut freed=0;let mut remove=HashSet::new();
+ for(t,n)in candidates{freed+=n;remove.insert(t);if freed>=overflow{break}}
+ // No mutation if nearby data or unflushed observations are the only space.
+ if freed<overflow{return false}
+ evict_clean_regions(level,&remove);true
+}
+fn defer_disk_tile(level:&mut Level,tile:(i32,i32),now:u64){
+ const CAP:usize=512;
+ if level.disk_retry.len()>=CAP&&!level.disk_retry.contains_key(&tile){
+  if let Some(old)=level.disk_retry.iter().min_by_key(|(_,v)|**v).map(|(t,_)|*t){level.disk_retry.remove(&old);}
+ }
+ level.disk_retry.insert(tile,now.saturating_add(2000));
+}
+fn disk_tile_ready(level:&Level,tile:(i32,i32),now:u64)->bool{
+ !level.disk_seen.contains(&tile)&&level.disk_retry.get(&tile).is_none_or(|&until|now>=until)
 }
 #[allow(clippy::too_many_arguments)]
 fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key:LevelKey,cx:f64,cz:f64,step:f64,cols:i32,rows:i32,frame:u64,budget:usize){
@@ -5196,16 +5247,20 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
  let b=tile_of((grid(cx+cols as f64*step/2.,q),grid(cz+rows as f64*step/2.,q)));
  let level=cache.level_mut(key,frame);
  if level.cells.len()>MAX_CELLS_PER_LEVEL{trim_tiles(level,grid(cx,q),grid(cz,q));}
- if level.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL{return}
+ let now=host.millis();
+ level.disk_retry.retain(|_,until|*until>now);
  if level.disk_seen.len()>2048{level.disk_seen.retain(|t|(t.0-center.0).abs()<16&&(t.1-center.1).abs()<16);}
  let mut missing=Vec::new();
  for z in a.1.max(center.1-16)..=b.1.min(center.1+16){for x in a.0.max(center.0-16)..=b.0.min(center.0+16){
-  if !level.disk_seen.contains(&(x,z)){missing.push((x,z));}
+  if disk_tile_ready(level,(x,z),now){missing.push((x,z));}
  }}
  missing.sort_unstable_by_key(|t|(t.0-center.0).pow(2)+(t.1-center.1).pow(2));
  for tile in missing.into_iter().take(budget){
-  if level.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL{break}
-  let Ok(data)=read_tile_files(host.data_files(),world,dim,key,tile)else{continue};
+  let Ok(data)=read_tile_files(host.data_files(),world,dim,key,tile)else{defer_disk_tile(level,tile,now);continue};
+  let need=data.keys().filter(|k|!level.cells.contains_key(k)).count();
+  // The old cap returned before reading even a missing tile. A large, closed
+  // recording cache could therefore never show archived terrain again.
+  if !make_room_for_tile(level,tile,center,need){defer_disk_tile(level,tile,now);continue}
   level.disk_seen.insert(tile);
   if data.is_empty(){continue}
   for(k,c)in data{if !level.cells.contains_key(&k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
@@ -5260,6 +5315,40 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  saved.insert(k,current);merge_tile_cell(&mut saved,k,old,true);assert_eq!(saved[&k].color,99);
  merge_tile_cell(&mut saved,k,old,false);assert_eq!(saved[&k].color,1);
  merge_tile_cell(&mut saved,(0,0),current,true);assert_eq!(saved[&(0,0)].color,99);
+}
+#[test]fn historical_region_load_at_limit_evicts_far_clean_not_unsaved(){
+ let mut l=Level::new();let key=(1,0,0);
+ for t in 0..43{for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
+   l.cells.insert((t*TILE_EDGE+x,z),Cell{color:1,..Cell::default()});
+ }}l.disk_seen.insert((t,0));}
+ assert!(l.cells.len()+TILE_CELLS>MAX_CELLS_PER_LEVEL);
+ l.dirty_tiles.insert((0,0));l.dirty_cells.insert((0,0));
+ let prior=l.revision;
+ assert!(make_room_for_tile(&mut l,(50,0),(50,0),TILE_CELLS));
+ assert!(l.cells.contains_key(&(0,0)));assert!(!l.cells.contains_key(&(TILE_EDGE,0)));assert!(!l.disk_seen.contains(&(1,0)));
+ assert!(l.revision>prior);assert!(l.cells.len()+TILE_CELLS<=MAX_CELLS_PER_LEVEL);
+ for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{insert_cell_inner(&mut l,key,(50*TILE_EDGE+x,z),Cell{color:0xff112233,..Cell::default()},false);}}
+ assert_eq!(l.cells.len(),43*TILE_CELLS);assert!(l.cells.contains_key(&(50*TILE_EDGE,0)));
+ let count=l.cells.len();let rev=l.revision;
+ assert!(!make_room_for_tile(&mut l,(-100,0),(50,0),TILE_CELLS));assert_eq!(l.cells.len(),count);assert_eq!(l.revision,rev);
+}
+#[test]fn corrupt_region_retry_does_not_starve_neighbors_and_has_cap(){
+ let mut l=Level::new();defer_disk_tile(&mut l,(0,0),1000);
+ assert!(!disk_tile_ready(&l,(0,0),1001));assert!(disk_tile_ready(&l,(1,0),1001));assert!(disk_tile_ready(&l,(0,0),3000));
+ for i in 0..600{defer_disk_tile(&mut l,(i,1),2000);}
+ assert!(l.disk_retry.len()<=512);
+ let mut tile=HashMap::new();tile.insert((1,1),Cell{color:1,y:i32::MAX,..Cell::default()});
+ assert!(tile_decode(&tile_encode(&tile,(0,0)),(0,0)).is_none());
+}
+#[test]fn same_cell_count_refresh_changes_terrain_revision_and_drag_direction(){
+ let mut l=Level::new();let k=(1,0,0);
+ let a=Cell{color:0xff112233,y:50,top:50,..Cell::default()};
+ insert_cell_inner(&mut l,k,(0,0),a,false);let before=l.revision;
+ insert_cell_inner(&mut l,k,(0,0),a,false);assert_eq!(l.revision,before);
+ insert_cell_inner(&mut l,k,(0,0),Cell{color:0xff334455,..a},false);
+ assert_eq!(l.cells.len(),1);assert!(l.revision>before);
+ assert_ne!(l.generation,Level::new().generation);
+ assert_eq!(terrain_translation([12.,-6.],[0.,0.],2.),[-6,3]);
 }
 #[test] fn dirty_layers_and_regions_cannot_be_evicted_before_write(){
  let mut l=Level::new();for tile in 0..48 {for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
