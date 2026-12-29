@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.6"
-description = "0.27.6：修复缩放跨层错误记录、时间预算漏采与未加载区块重试。"
+version = "0.27.7"
+description = "0.27.7：真实空切片及洞穴列清除旧色，存档与PNG同步。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "164fa30dae401c1e65ea653cbfda5e246729e9f0b64738185798d6ef40a92770f6e5255e0caf8c783e03ed04e41e9f05b9c28e4a5199fdcbe5c094f3051e7e0d"
+sha512 = "3d845b356d747891a1c22f8ddef94bbdd2119ebeed4fa29529e3fda008f6f48a1387213178894274e3c0242bcbef5665240370d6472a1be891a61281a31985b5"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

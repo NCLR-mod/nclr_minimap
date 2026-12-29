@@ -81,7 +81,6 @@ struct Raster { grid:Grid, pixels:Vec<Pixel> }
 impl Raster{
     fn new(grid:Grid)->Self {Self{grid,pixels:vec![EMPTY;(grid.width*grid.height)as usize]}}
     fn paint(&mut self,s:Sample)->ExportResult<()>{
-        if s.color==0{return Ok(())}
         let b=footprint(s.at,s.q).ok_or("地图像素超出世界范围")?;
         let g=self.grid;let to=|v:i64,i:usize|(v-g.bounds.min[i]).div_euclid(g.scale);
         let x0=to(b.min[0],0).max(0);let z0=to(b.min[1],1).max(0);
@@ -91,7 +90,7 @@ impl Raster{
             let i=z as usize*g.width as usize+x as usize;
             let dx=center[0]-(g.bounds.min[0]*2+2*x*g.scale+g.scale-1);
             let dz=center[1]-(g.bounds.min[1]*2+2*z*g.scale+g.scale-1);
-            let distance=(dx*dx+dz*dz)as u64;let q=s.q as u16;let color=s.color|0xFF00_0000;
+            let distance=(dx*dx+dz*dz)as u64;let q=s.q as u16;let color=if s.color==0{0}else{s.color|0xFF00_0000};
             let p=&mut self.pixels[i];
             // Actual finer samples always win; ties are stable and choose the
             // nearest observed point, never invent terrain by interpolation.
@@ -106,8 +105,8 @@ struct Edges{east:[i32;64],south:[i32;64]}
 impl Edges{
     fn read(c:&HashMap<(i32,i32),Cell>,id:RegionId)->Self{
         let base=[id.x*TILE_EDGE,id.z*TILE_EDGE];
-        Self{east:std::array::from_fn(|i|c.get(&(base[0]+63,base[1]+i as i32)).map_or(i32::MIN,|v|v.top)),
-             south:std::array::from_fn(|i|c.get(&(base[0]+i as i32,base[1]+63)).map_or(i32::MIN,|v|v.top))}
+        Self{east:std::array::from_fn(|i|c.get(&(base[0]+63,base[1]+i as i32)).filter(|v|v.color!=0).map_or(i32::MIN,|v|v.top)),
+             south:std::array::from_fn(|i|c.get(&(base[0]+i as i32,base[1]+63)).filter(|v|v.color!=0).map_or(i32::MIN,|v|v.top))}
     }
 }
 
@@ -243,14 +242,14 @@ impl Job{
         self.index+=1;Ok(())
     }
     fn samples(&self,id:RegionId,c:&HashMap<(i32,i32),Cell>)->Vec<Sample>{
-        c.iter().filter(|(_,v)|v.color!=0).map(|(&at,v)|{
+        c.iter().filter(|(_,v)|v.recorded()).map(|(&at,v)|{
             let mut cell=*v;
-            if self.color==0{
-                let north=c.get(&(at.0,at.1-1)).map(|v|v.top).or_else(||{
+            if self.color==0&&v.color!=0{
+                let north=c.get(&(at.0,at.1-1)).filter(|v|v.color!=0).map(|v|v.top).or_else(||{
                     if at.1.rem_euclid(64)!=0{return None}
                     self.edges.get(&RegionId{z:id.z-1,..id}).map(|e|e.south[at.0.rem_euclid(64)as usize]).filter(|&x|x!=i32::MIN)
                 }).unwrap_or(v.top);
-                let west=c.get(&(at.0-1,at.1)).map(|v|v.top).or_else(||{
+                let west=c.get(&(at.0-1,at.1)).filter(|v|v.color!=0).map(|v|v.top).or_else(||{
                     if at.0.rem_euclid(64)!=0{return None}
                     self.edges.get(&RegionId{x:id.x-1,..id}).map(|e|e.east[at.1.rem_euclid(64)as usize]).filter(|&x|x!=i32::MIN)
                 }).unwrap_or(v.top);
@@ -345,7 +344,7 @@ pub(super) fn toggle(host:&dyn ClientHost){
         let st=lock(&STATE);if st.world_key!=archive{return Err("地图档案已切换".into())}
         let dim=view_dim_of(&st);if dim.is_empty(){return Err("当前地图维度未知".into())}
         let cave=view_cave(&st);let mut job=Job::new(archive,dim.clone(),cave.mode,cave.y,st.color_mode);
-        // Snapshot all unsaved colored cells from this exact layer. Clean
+        // Snapshot all unsaved recorded cells from this exact layer. Clean
         // resident cells already exist in region files; never export unrelated
         // archives, dimensions, layer heights, waypoints or live entities.
         if let Some(cache)=st.caches.get(&dim){
@@ -353,7 +352,7 @@ pub(super) fn toggle(host:&dyn ClientHost){
             for (&key,l) in &cache.levels{
                 if key.1!=job.mode||key.2!=job.y{continue}
                 for &at in &l.dirty_cells{
-                    let cell=*l.cells.get(&at).filter(|c|c.color!=0).ok_or("地图待保存像素无效")?;
+                    let cell=*l.cells.get(&at).filter(|c|c.recorded()).ok_or("地图待保存像素无效")?;
                     count+=1;if count>BACKPRESSURE_CELLS{return Err("待保存地图太多，请稍后重试".into())}
                     job.add_pending(key.0,Pending{at,cell,legacy:l.legacy_cells.contains(&at)})?;
                 }
@@ -484,6 +483,16 @@ mod tests{
         r.paint(Sample{at:(0,0),q:4,color:0xffaabbcc}).unwrap();
         assert_eq!(r.pixels[12].color,0xff102030);assert_eq!(r.pixels[0].color,0xffaabbcc);
         assert_eq!(r.pixels[24].color,0); // outside the coarse cell
+        // A real finer empty sample must punch a transparent pixel through
+        // a coarser stale colour in either painting order.
+        let mut r=Raster::new(g);
+        r.paint(Sample{at:(0,0),q:1,color:0}).unwrap();
+        r.paint(Sample{at:(0,0),q:4,color:0xffaabbcc}).unwrap();
+        assert_eq!(r.pixels[12].color,0);assert_eq!(r.pixels[12].q,1);
+        let mut r=Raster::new(g);
+        r.paint(Sample{at:(0,0),q:4,color:0xffaabbcc}).unwrap();
+        r.paint(Sample{at:(0,0),q:1,color:0}).unwrap();
+        assert_eq!(r.pixels[12].color,0);assert_eq!(r.pixels[0].color,0xffaabbcc);
         let far=Grid::new(Bounds{min:[-30_000_000,-2],max:[30_000_000,2]},1).unwrap();
         assert!(far.width<=1024&&far.scale>1);assert!(footprint((i32::MAX,0),1280).is_none());
     }

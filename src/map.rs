@@ -181,14 +181,15 @@ const MENU_ACTIONS_WAYPOINT: [u8; 8] = [8, 3, 2, 5, 6, 7, 12, 4];
 const MENU_ITEMS_TEMPORARY:[&str;9]=["定位到标点（不传送）","传送到这里","传送到对应维度","编辑标点","切换标点图标","分享标点到聊天栏","禁用标点","保存为永久标点","删除临时标点"];
 const MENU_ACTIONS_TEMPORARY:[u8;9]=[8,3,2,5,6,7,12,14,4];
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Cell {
     /// 有颜色的那一格的高度。
     y: i32,
     /// 顶面高度。
     top: i32,
-    /// 地图色；0 = 探过但这几格没有能画的颜色（负缓存，别再问了）。
+    /// 地图色；0 可以是未知/无色，也可以是实际确认的空格。
     color: u32,
+    confirmed_empty:bool,
     /// 已经算好明暗的最终颜色：画的时候直接用，不用每帧再查两次邻格。
     shaded: u32,
     /// 0.13.0：群系配色（群系模式用）。
@@ -196,6 +197,20 @@ struct Cell {
     /// 0.13.0：存档/采样时拿到的天空光、方块光（0..15，光照模式用）。
     sky_light: u8,
     block_light: u8,
+}
+// Old tile/checkpoint rows always write light in 0..15 and never persist
+// a zero colour. Reserve one otherwise-unused light byte for a real void.
+// The row size, magic and all coloured records remain byte-compatible;
+// old readers skip zero-colour rows rather than treating void as terrain.
+const CONFIRMED_EMPTY_LIGHT:u8=0x80;
+impl Cell {
+    fn empty_at(y:i32)->Self{Self{y,top:y,confirmed_empty:true,..Self::default()}}
+    fn recorded(&self)->bool{self.color!=0||self.confirmed_empty}
+    fn disk_sky(&self)->u8{if self.confirmed_empty&&self.color==0{CONFIRMED_EMPTY_LIGHT}else{self.sky_light.min(15)}}
+    fn decode_sky(&mut self,sky:u8,allow_empty:bool){
+        self.confirmed_empty=allow_empty&&self.color==0&&sky==CONFIRMED_EMPTY_LIGHT;
+        self.sky_light=if self.confirmed_empty{0}else{sky.min(15)};
+    }
 }
 
 #[derive(Clone)]
@@ -295,7 +310,7 @@ impl Level {
         }
         self.band_y = band;
         let before = self.cells.len();
-        self.cells.retain(|_, cell| cell.color != 0);
+        self.cells.retain(|k,cell|cell.recorded()||self.dirty_cells.contains(k));
         let changed=before!=self.cells.len();if changed{self.revision=self.revision.wrapping_add(1);}changed
     }
 
@@ -949,7 +964,7 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
 fn recording_work(new:bool,existing:bool,live_map:bool,ticks:u32)->(bool,bool){
  (new&&!live_map&&ticks%4==0,existing&&ticks%20==4)
 }
-fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(|c|c.color!=0)}
+fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(Cell::recorded)}
 #[test]fn known_sample_cannot_enter_acquisition_after_disk_restore(){
  let mut l=Level::new();let a=(1,2);let b=(2,2);let c=(3,2);
  l.cells.insert(a,Cell{color:0xff223344,..Cell::default()});l.cells.insert(b,Cell::default());
@@ -1701,13 +1716,14 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
         for (&(q,mode,y),level) in levels {
             if mode>CAVE_FLOOR{return None}
             out.extend_from_slice(&q.to_le_bytes());out.push(mode);out.extend_from_slice(&y.to_le_bytes());
-            // Every dirty coordinate must have an actual colored sample. Do not
+            // Every dirty coordinate must have an actual recorded sample. Do not
             // claim checkpoint success if any tracked coordinate is missing.
             out.extend_from_slice(&(level.dirty_cells.len() as u32).to_le_bytes());
             for &k in &level.dirty_cells {
-                let cell=level.cells.get(&k).filter(|c|c.color!=0)?;
+                let cell=level.cells.get(&k).filter(|c|c.recorded())?;
+                if cell.confirmed_empty&&(mode==0||level.legacy_cells.contains(&k)){return None}
                 for v in [k.0 as u32,k.1 as u32,cell.y as u32,cell.top as u32,cell.color,cell.biome] {out.extend_from_slice(&v.to_le_bytes());}
-                out.push(cell.sky_light.min(15));out.push(cell.block_light.min(15));out.push(u8::from(level.legacy_cells.contains(&k)));
+                out.push(cell.disk_sky());out.push(cell.block_light.min(15));out.push(u8::from(level.legacy_cells.contains(&k)));
             }
         }
     }
@@ -1748,10 +1764,12 @@ fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,
             if total>if legacy{CACHE_CELL_CAP}else{MAX_CHECKPOINT_CELLS}{return None}
             let mut level=Level::new();
             for _ in 0..count {
-                let k=(r.i32(),r.i32());let cell=Cell{y:r.i32(),top:r.i32(),color:r.u32(),shaded:0,biome:r.u32(),sky_light:r.u8().min(15),block_light:r.u8().min(15)};
+                let k=(r.i32(),r.i32());let mut cell=Cell{y:r.i32(),top:r.i32(),color:r.u32(),shaded:0,biome:r.u32(),..Cell::default()};
+                let sky=r.u8();cell.block_light=r.u8().min(15);
                 let source=if legacy{1}else{r.u8()};
+                cell.decode_sky(sky,v5&&mode!=0&&source==0);
                 if !r.ok||source>1||k.0.abs_diff(0)>30_001_000||k.1.abs_diff(0)>30_001_000||cell.y.abs_diff(0)>100_000||cell.top.abs_diff(0)>100_000||level.cells.contains_key(&k){return None}
-                if cell.color!=0 {
+                if cell.recorded() {
                     level.cells.insert(k,cell);level.dirty_cells.insert(k);level.dirty_tiles.insert(tile_of(k));
                     if source==1{level.legacy_cells.insert(k);}
                 }
@@ -2283,8 +2301,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                         let wx = cx + (cx_px - mx as f64) * scale;
                         let gx = grid(wx, q);
                         // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
-                        let color = level.and_then(|l|l.cells.get(&(gx,gz))).filter(|c|c.color!=0).copied()
-                            .or_else(||resolve_local(&cache.levels,&others,q,(gx,gz)))
+                        let color = display_sample(level,&cache.levels,&others,q,(gx,gz))
                             .map_or(0,|found|mode_cell_color(&found,color_mode));
                         if color != 0 {
                             filled += 1;
@@ -2533,7 +2550,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let hint = if cave.mode == CAVE_FLOOR {
             format!("Y {} 附近暂无已记录的洞穴地面",cave.y)
         } else if cave.mode != 0 {
-            format!("Y {} 这一层全是空的（空气）——换一层看看", cave.y)
+            format!("Y {} 当前范围暂无可见方块，部分区块可能未加载", cave.y)
         } else {
             format!(
                 "{} 还没有地图记录——先在里面走动一次，再打开这张地图",
@@ -2985,12 +3002,18 @@ fn resolve_local(
         };
         let other_key = (grid(wx, other.0), grid(wz, other.0));
         if let Some(cell) = level.cells.get(&other_key) {
-            if cell.color != 0 {
+            if cell.recorded() {
                 return Some(*cell);
             }
         }
     }
     None
+}
+// A confirmed empty sample is still a sample. Never fill its transparent
+// pixel with a stale, approximate coarser observation.
+fn display_sample(level:Option<&Level>,levels:&HashMap<LevelKey,Level>,others:&[LevelKey],q:i32,key:(i32,i32))->Option<Cell>{
+    level.and_then(|l|l.cells.get(&key)).filter(|c|c.recorded()).copied()
+        .or_else(||resolve_local(levels,others,q,key))
 }
 
 /// 真正去问宿主：一次拿一批顶面高度，再逐列找地图色。
@@ -3022,6 +3045,9 @@ fn probe_host(
     if columns.len()!=need.len(){for &k in need{level.mark_missing(k);}return;}
     // 0.3.x 每探一格都要 host.block_states() 一次；这里整个批次只开一次。
     let states = host.block_states();
+    // An air state outside the actual dimension is not a loaded observation.
+    let slice_in_bounds=mode==1&&world.height(host).is_some_and(|(min,height)|height>0&&layer_y>=min&&min.checked_add(height).is_some_and(|end|layer_y<end));
+    let mut air_states=HashMap::<BlockState,bool>::new();
     for ((gx, gz), column) in need.iter().zip(columns) {
         let (wx, wz) = (*gx * q, *gz * q);
         let Some(column) = column else {
@@ -3039,6 +3065,10 @@ fn probe_host(
                 level.mark_missing((*gx,*gz));continue;
             };
             let color=map_rgb(&states,state);
+            if color==0&&slice_in_bounds&&*air_states.entry(state).or_insert_with(||host.block_state_string(state).is_some_and(|name|is_air_name(&name))){
+                insert_cell(level,key,(*gx,*gz),Cell::empty_at(layer_y));
+                continue
+            }
             (color, layer_y)
         };
         // 洞穴带里 `top` 存"取到色的那一格"而不是屋顶：明暗靠邻格高差算，
@@ -3061,6 +3091,7 @@ fn probe_host(
                 biome,
                 sky_light: column.sky_light,
                 block_light: column.block_light,
+                confirmed_empty:false,
             },
         );
     }
@@ -3128,7 +3159,7 @@ fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:Le
         })));
         let cell=match projected_floor(start,voxels){
             Err(())=>{mark_cave_missing(level,&[k]);continue}
-            Ok(None)=>Cell{y,top:y,..Cell::default()},
+            Ok(None)=>Cell::empty_at(y),
             Ok(Some((color,floor)))=>{
                 let top=floor+1;
                 let pos=[k.0*q,top,k.1*q];
@@ -3150,7 +3181,10 @@ fn insert_cell(level:&mut Level,layer:LevelKey,key:(i32,i32),cell:Cell){
     insert_cell_inner(level,layer,key,cell,true);
 }
 fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut cell: Cell, observed:bool) {
-    if cell.color==0 && level.cells.get(&key).is_some_and(|old|old.color!=0){return}
+    // Generic no-colour probes (uncoloured surface, transient unknown, or
+    // out-of-range Y) never erase real terrain or real confirmed emptiness.
+    if !cell.recorded()&&level.cells.get(&key).is_some_and(Cell::recorded){return}
+    if cell.confirmed_empty&&(cell.color!=0||layer.1==0){return}
     let shade = shade_of(level, layer, key, cell.y, cell.top);
     cell.shaded = if cell.color != 0 {
         shade_color(cell.color, shade)
@@ -3158,7 +3192,7 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
         0
     };
     let was_legacy=level.legacy_cells.remove(&key);
-    if observed && cell.color!=0&&(was_legacy||level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light)){
+    if observed && cell.recorded()&&(was_legacy||level.cells.get(&key).is_none_or(|old|old.color!=cell.color||old.confirmed_empty!=cell.confirmed_empty||old.y!=cell.y||old.top!=cell.top||old.biome!=cell.biome||old.sky_light!=cell.sky_light||old.block_light!=cell.block_light)){
         level.dirty_cells.insert(key);level.dirty_tiles.insert(tile_of(key));
     }else if !observed && was_legacy{level.dirty_cells.remove(&key);}
     let mut changed=level.cells.insert(key,cell)!=Some(cell);
@@ -5131,10 +5165,10 @@ fn tile_encode(c:&HashMap<(i32,i32),Cell>,tile:(i32,i32))->Vec<u8>{
  let mut out=TILE_MAGIC.to_vec();out.extend_from_slice(&0u32.to_le_bytes());let mut n=0u32;
  for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
   let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
-  let Some(cell)=c.get(&k).filter(|c|c.color!=0)else{continue};
+  let Some(cell)=c.get(&k).filter(|c|c.recorded())else{continue};
   out.extend_from_slice(&((z*TILE_EDGE+x)as u16).to_le_bytes());
   for v in [cell.y as u32,cell.top as u32,cell.color,cell.biome]{out.extend_from_slice(&v.to_le_bytes());}
-  out.push(cell.sky_light.min(15));out.push(cell.block_light.min(15));n+=1;
+  out.push(cell.disk_sky());out.push(cell.block_light.min(15));n+=1;
  }}
  out[8..12].copy_from_slice(&n.to_le_bytes());out
 }
@@ -5147,9 +5181,9 @@ fn tile_decode(bytes:&[u8],tile:(i32,i32))->Option<HashMap<(i32,i32),Cell>>{
   let i=u16::from_le_bytes(row[..2].try_into().ok()?)as i32;if i>=TILE_EDGE*TILE_EDGE{return None}
   let k=(tile.0.checked_mul(TILE_EDGE)?.checked_add(i%TILE_EDGE)?,tile.1.checked_mul(TILE_EDGE)?.checked_add(i/TILE_EDGE)?);
   let u=|i:usize|u32::from_le_bytes(row[i..i+4].try_into().unwrap());
-  let c=Cell{y:u(2)as i32,top:u(6)as i32,color:u(10),shaded:0,biome:u(14),sky_light:row[18].min(15),block_light:row[19].min(15)};
+  let mut c=Cell{y:u(2)as i32,top:u(6)as i32,color:u(10),shaded:0,biome:u(14),block_light:row[19].min(15),..Cell::default()};c.decode_sky(row[18],true);
   if k.0.abs_diff(0)>30_001_000||k.1.abs_diff(0)>30_001_000||c.y.abs_diff(0)>100_000||c.top.abs_diff(0)>100_000{return None}
-  if c.color!=0&&cells.insert(k,c).is_some(){return None}
+  if c.recorded()&&cells.insert(k,c).is_some(){return None}
  }Some(cells)
 }
 fn read_tile_files(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,tile:(i32,i32))->Result<HashMap<(i32,i32),Cell>,String>{
@@ -5169,7 +5203,7 @@ fn write_tile(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,tile:(i32,
  for z in 0..TILE_EDGE{for x in 0..TILE_EDGE{
   let k=(tile.0*TILE_EDGE+x,tile.1*TILE_EDGE+z);
   if !level.dirty_cells.contains(&k){continue}
-  let c=level.cells.get(&k).filter(|c|c.color!=0)?;
+  let c=level.cells.get(&k).filter(|c|c.recorded())?;
   merge_tile_cell(&mut merged,k,*c,level.legacy_cells.contains(&k));
  }}
  files.write(&path,&tile_encode(&merged,tile)).ok()?;
@@ -5289,7 +5323,7 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
   if !make_room_for_tile(level,tile,center,need){defer_disk_tile(level,tile,now);continue}
   level.disk_seen.insert(tile);
   if data.is_empty(){continue}
-  for(k,c)in data{if !level.cells.contains_key(&k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
+  for(k,c)in data{if !recorded_sample(level,k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
   level.built_cols=-1;
  }
 }
@@ -5331,7 +5365,7 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  assert_ne!(a,tile_name("world-b","minecraft:overworld",(1,0,0),(-2,0)));
  assert_ne!(a,tile_name("world-a","minecraft:the_end",(1,0,0),(-2,0)));
  assert_ne!(a,tile_name("world-a","minecraft:overworld",(1,1,0),(-2,0)));
- let mut cells=HashMap::new();cells.insert((-65,63),Cell{y:80,top:82,color:0xff102030,shaded:0,biome:4,sky_light:15,block_light:7});
+ let mut cells=HashMap::new();cells.insert((-65,63),Cell{y:80,top:82,color:0xff102030,shaded:0,biome:4,sky_light:15,block_light:7,confirmed_empty:false});
  cells.insert((-64,63),Cell{color:1,..Cell::default()});
  let data=tile_encode(&cells,(-2,0));let decoded=tile_decode(&data,(-2,0)).unwrap();
  assert_eq!(decoded.len(),1);assert_eq!(decoded[&(-65,63)].color,0xff102030);assert_eq!(decoded[&(-65,63)].block_light,7);
@@ -5562,6 +5596,36 @@ mod archive_transaction_tests {
   let (mut all,again)=load_archive(&f,A).unwrap();assert!(again);for (dim,cache) in &mut all{for (&key,level) in &mut cache.levels{let tiles:Vec<_>=level.dirty_tiles.iter().copied().collect();for t in tiles{let merged=write_tile(&f,A,dim,key,t,level).unwrap();acknowledge_tile(level,key,t,&merged);}}}
   assert_eq!(dirty_pixels(&all),0);assert!(write_checkpoint(&f,A,&all));let(restored,waiting)=load_archive(&f,A).unwrap();assert!(!waiting);assert_eq!(dirty_pixels(&restored),0);
   assert_eq!(f.read(&ConfigPath::new(&cache_file_name(A)).unwrap()).unwrap(),old);let (other,pending)=load_archive(&f,B).unwrap();assert!(other.is_empty()&&!pending);
+ }
+ #[test] fn confirmed_empty_survives_checkpoint_and_tile_merge_without_erasing_unknown_or_other_cells(){
+  let k=(1,1,65);let pt=(2,3);let other=(20,20);let tile=(0,0);let f=Files::default();
+  let mut level=Level::new();let color=c(0xff112233);let empty=Cell::empty_at(65);
+  insert_cell_inner(&mut level,k,pt,color,false);
+  insert_cell(&mut level,k,pt,Cell::default());assert_eq!(level.cells[&pt],Cell{shaded:level.cells[&pt].shaded,..color});
+  insert_cell(&mut level,k,pt,empty);
+  assert!(recorded_sample(&level,pt)&&level.cells[&pt].confirmed_empty&&level.dirty_cells.contains(&pt));
+  insert_cell(&mut level,k,pt,Cell::default());assert_eq!(level.cells[&pt],empty);
+  let mut cached=DimCache::for_dim(D);cached.levels.insert(k,level);
+  let mut caches=HashMap::new();caches.insert(D.into(),cached);
+  assert!(write_checkpoint(&f,A,&caches));let(mut replay,waiting)=load_archive(&f,A).unwrap();assert!(waiting);
+  let level=replay.get_mut(D).unwrap().levels.get_mut(&k).unwrap();assert_eq!(level.cells[&pt],empty);
+  let path=ConfigPath::new(&tile_name(A,D,k,tile)).unwrap();
+  let disk=[(pt,color),(other,c(0xff445566))].into_iter().collect();
+  let old=tile_encode(&disk,tile);f.write(&path,&old).unwrap();
+  f.fail_write.set(true);assert!(write_tile(&f,A,D,k,tile,level).is_none());assert_eq!(f.read(&path).unwrap(),old);
+  f.fail_write.set(false);let merged=write_tile(&f,A,D,k,tile,level).unwrap();assert_eq!(merged[&pt],empty);
+  assert_eq!(merged[&other].color,0xff445566);acknowledge_tile(level,k,tile,&merged);assert!(level.dirty_cells.is_empty());
+  let disk=read_tile_files(&f,A,D,k,tile).unwrap();assert_eq!(disk[&pt],empty);
+  let mut fresh=Level::new();insert_cell_inner(&mut fresh,k,pt,disk[&pt],false);assert!(fresh.dirty_cells.is_empty());
+  let coarse_key=(4,1,65);let mut coarse=Level::new();insert_cell(&mut coarse,coarse_key,(1,1),color);
+  let levels=HashMap::from([(coarse_key,coarse)]);
+  assert!(display_sample(Some(&fresh),&levels,&[coarse_key],1,pt).unwrap().confirmed_empty);
+  assert!(display_sample(None,&levels,&[coarse_key],1,pt).unwrap().color!=0);
+  insert_cell(&mut fresh,k,pt,color);assert!(fresh.cells[&pt].color!=0&&fresh.dirty_cells.contains(&pt));
+  let old_unknown=Cell::default();let bytes=tile_encode(&HashMap::from([(pt,old_unknown)]),tile);
+  assert!(tile_decode(&bytes,tile).unwrap().is_empty());
+  let mut legacy_overlap=HashMap::from([(pt,empty)]);merge_tile_cell(&mut legacy_overlap,pt,color,true);
+  assert_eq!(legacy_overlap[&pt],empty);
  }
  #[test] fn disk_reads_are_not_new_observations_and_zero_probe_does_not_drop_pending(){
   let mut l=Level::new();let k=(1,0,0);let p=(1,1);insert_cell_inner(&mut l,k,p,c(0xff010101),false);assert!(l.dirty_cells.is_empty());
