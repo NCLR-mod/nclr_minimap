@@ -38,6 +38,8 @@
 //!
 //! 三个维度各有一份缓存（换维度不清）：当前维度继续采样，另外两个维度显示上一次的记录，
 //! 所以在下界也能看见主世界的图，跟原 mod 一样。
+#[path = "map_export.rs"]
+mod export;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -627,6 +629,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
 
 /// 请求关闭（按钮 / M / Esc）。
 pub(crate) fn request_close() {
+    export::cancel();
     CLOSE.store(true, Ordering::Relaxed);
 }
 
@@ -781,7 +784,7 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     if mobs && is_open(host) && ticks % 10 == 0 {
         scan_markers(host);
     }
-    if cfg::cfg().map&&ticks%4==0 {
+    if cfg::cfg().map&&ticks%4==0&&!export::active() {
         // Keep recording the actual explored dimension while browsing an
         // offline dimension; avoid duplicating the live render scan.
         let live_map=is_open(host)&&host.camera().is_some_and(|c|view_dim_of(&lock(&STATE))==c.dimension);
@@ -1634,8 +1637,8 @@ fn finish_recovery(host:&dyn ClientHost){
     if ok{st.recovering=false;st.dirty=false;}
 }
 // Called by lifecycle hooks even if the full-screen map was never opened.
-pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){let _=checkpoint_active(host);}
-pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{checkpoint_active(host)}
+pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){export::cancel();let _=checkpoint_active(host);}
+pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{export::cancel();checkpoint_active(host)}
 
 pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
     let key=compute_world_key(host);let st=lock(&STATE);
@@ -1647,6 +1650,7 @@ pub(crate) fn cached_archive()->Option<String>{
 }
 fn world_ready(host:&dyn ClientHost)->bool{confirmed_archive(host).is_some()}
 fn cancel_world_actions(){
+    export::cancel();
     *lock(&PENDING_TP)=None;*lock(&LANDING)=None;
     lock(&PANEL_DEL).clear();lock(&PANEL_ROWS).clear();
 }
@@ -1668,12 +1672,14 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     world_ready(host)
 }
 pub(crate) fn persist_tick(host:&mut dyn ClientHost){
-    let ticks=cfg::ticks();let _=ensure_world(host);
+    let ticks=cfg::ticks();let ready=ensure_world(host);
+    if export::active()&&!export::preparing(){if ready{export::tick(host);return}else{export::cancel();}}
     if ticks%40==0 {let archive=compute_world_key(host);wc::observe(host,&archive);}
     let (key,blocked)={let st=lock(&STATE);(st.world_key.clone(),st.storage_blocked)};
     if !key.is_empty(){if blocked&&ticks%40==0&&compute_world_key(host)==key{load_cache(host,&key);}flush_tiles(host,&key,1);finish_recovery(host);}
     if ticks%4==0{trim_global(&mut lock(&STATE));}
     if ticks%600==0{let _=checkpoint_active(host);}
+    if export::preparing(){export::prepare_tick(host);}
 }
 
 /// 面板里的行高，画和点都得一样。
@@ -1854,6 +1860,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         draw.text(hint,[(screen[0]-draw.text_width(hint))*0.5,screen[1]*0.5],GOLD,true);
         let close=side_rects(screen)[0];let _=draw.widget_button(close,&Text::literal("关闭"),true,false);
         let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,false);
+        if export::active(){let _=draw.widget_button(tool_rect(14),&Text::literal("取消"),true,true);}
         crate::profiles::draw(host,draw,screen,mouse);return
     }
     // 0.6.4：自检用。整帧（采样 + 贴图 + 文字）花了多少毫秒，直接写在屏幕左下角。
@@ -1920,7 +1927,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let layer_key=cave.key(q);
 
     trim_global(&mut st);
-    let ram_available=cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
+    let ram_available=!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
     // Lazily restore at most one region per render frame. Dragging should
     // reuse the previous batch instead of starting disk IO while moving.
     if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
@@ -2408,6 +2415,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let _ = draw.widget_button(slime_rect(), &Text::literal("史莱姆"), true, slime_now);
     let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,crate::profiles::is_open());
     let _=draw.widget_button(tool_rect(13),&Text::literal("足迹"),true,cfg.footsteps);
+    let exporting=export::active();
+    let _=draw.widget_button(tool_rect(14),&Text::literal(if exporting{"取消"}else{"导出"}),true,exporting);
     if slime_now {
         let rect = slime_rect();
         draw.fill([rect[0] + 2.0, rect[1] + rect[3] - 3.0, rect[2] - 4.0, 2.0], 0xFF_55_DD_55);
@@ -2948,12 +2957,14 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
 ///
 /// Y 层切片是"这一层有什么"而不是地形，高差没有意义，所以整层用一个固定亮度。
 fn shade_of(level: &Level, layer: LevelKey, key: (i32, i32), y: i32, top: i32) -> f32 {
-    if layer.1 == 1 {
-        return 0.9;
-    }
     let north = level.cells.get(&(key.0, key.1 - 1)).filter(|c|c.color!=0).map_or(top, |cell| cell.top);
     let west = level.cells.get(&(key.0 - 1, key.1)).filter(|c|c.color!=0).map_or(top, |cell| cell.top);
-    let slope = (top - north) as f32 * 0.10 + (top - west) as f32 * 0.06;
+    shade_heights(layer.1,y,top,north,west)
+}
+
+fn shade_heights(mode:u8,y:i32,top:i32,north:i32,west:i32)->f32 {
+    if mode==1{return 0.9}
+    let slope = top.saturating_sub(north) as f32 * 0.10 + top.saturating_sub(west) as f32 * 0.06;
     let base = 0.78 + ((y as u32).wrapping_mul(2_654_435_761) & 0xFF) as f32 / 255.0 * 0.12;
     (base + slope).clamp(0.45, 1.0)
 }
@@ -4122,6 +4133,7 @@ pub(crate) fn mouse_pressed(
     if !world_ready(host){
         if hit(side_rects(screen)[0],point){request_close();}
         else if button==0&&hit(tool_rect(12),point){crate::profiles::open(host,screen);}
+        else if button==0&&hit(tool_rect(14),point)&&export::active(){export::cancel();}
         event.cancelled=true;return Flow::Cancel;
     }
 
@@ -4200,6 +4212,7 @@ pub(crate) fn mouse_pressed(
     }
     if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(13),point){if !cfg::toggle_footsteps(host){say("足迹设置保存失败，已保留原设置");}event.cancelled=true;return Flow::Cancel;}
+    if hit(tool_rect(14),point){panel_blur(host);export::toggle(host);event.cancelled=true;return Flow::Cancel;}
 
     // 右上角一列：关闭、标点列表、回到玩家。
     let side = side_rects(screen);
