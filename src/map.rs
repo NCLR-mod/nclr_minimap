@@ -1637,10 +1637,15 @@ fn finish_recovery(host:&dyn ClientHost){
 pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){let _=checkpoint_active(host);}
 pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{checkpoint_active(host)}
 
-fn world_ready(host:&dyn ClientHost)->bool{
+pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
     let key=compute_world_key(host);let st=lock(&STATE);
-    !key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering
+    (!key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering).then_some(key)
 }
+pub(crate) fn cached_archive()->Option<String>{
+    let st=lock(&STATE);
+    (!st.world_key.is_empty()&&!st.storage_blocked&&!st.recovering&&!st.save_error).then(||st.world_key.clone())
+}
+fn world_ready(host:&dyn ClientHost)->bool{confirmed_archive(host).is_some()}
 fn cancel_world_actions(){
     *lock(&PENDING_TP)=None;*lock(&LANDING)=None;
     lock(&PANEL_DEL).clear();lock(&PANEL_ROWS).clear();
@@ -2183,6 +2188,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         draw.text(&label, [lx, ry + 94.0], 0xFF_FF_D24A, true);
     }
 
+    if cfg.footsteps{
+        crate::footsteps::draw(draw,&st.world_key,&view_dim,(layer_key.1,layer_key.2),t0,area,None,|p|[mx+((p[0]-cx)/scale)as f32,my+((p[2]-cz)/scale)as f32]);
+    }
     // 5) 八向方位标。
     draw_compass(draw, area);
 
@@ -2399,6 +2407,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let _ = draw.widget_button(color_mode_rect(), &Text::literal(mode_label), true, color_now != 0);
     let _ = draw.widget_button(slime_rect(), &Text::literal("史莱姆"), true, slime_now);
     let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,crate::profiles::is_open());
+    let _=draw.widget_button(tool_rect(13),&Text::literal("足迹"),true,cfg.footsteps);
     if slime_now {
         let rect = slime_rect();
         draw.fill([rect[0] + 2.0, rect[1] + rect[3] - 3.0, rect[2] - 4.0, 2.0], 0xFF_55_DD_55);
@@ -4190,6 +4199,7 @@ pub(crate) fn mouse_pressed(
         return Flow::Continue;
     }
     if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
+    if hit(tool_rect(13),point){if !cfg::toggle_footsteps(host){say("足迹设置保存失败，已保留原设置");}event.cancelled=true;return Flow::Cancel;}
 
     // 右上角一列：关闭、标点列表、回到玩家。
     let side = side_rects(screen);

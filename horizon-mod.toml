@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.23.0"
-description = "0.23.0：路点 XYZ 完整编辑、维度坐标比例换算与负数坐标传送修复。"
+version = "0.24.0"
+description = "0.24.0：Xaero 式近期足迹、分维度渐隐轨迹与路点坐标编辑。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "564c0ee80d4112dc6e0a1c52da5768addb3d449f68cf987a46d244b63d006ef059fe08680a3032a79b5e4cd02f798c9e09f505775e8db5c4a57351b56481d456"
+sha512 = "25c07d382eeeeb73765186320882ce7c14555c32dd8745407f5648810eac19651f944c96e746671c6d04b1afa5cd3fd9cc36c29214a23a33f1929ec55de1a59b"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

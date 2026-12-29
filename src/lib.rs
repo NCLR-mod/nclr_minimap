@@ -11,6 +11,7 @@
 //!    小地图和 sight / bridge / soulwalk 的 HUD 按钮都靠这一句让位。
 mod beams;
 mod cfg;
+mod footsteps;
 mod hud;
 mod map;
 mod profiles;
@@ -47,6 +48,7 @@ impl Hooks for MinimapMod {
         // archive recovery, allow the close button but never sample the new world
         // into the old world's archive or send a deferred old-world teleport.
         map::persist_tick(host);
+        footsteps::tick(host);
         map::poll_close(host);
         waypoints::ensure(host);
         if !host.playing() {
@@ -86,10 +88,12 @@ impl Hooks for MinimapMod {
         map::checkpoint_lifecycle(host);
         profiles::close(host);
         profiles::invalidate();
+        footsteps::pause();
     }
     fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
         map::checkpoint_lifecycle(host);
         waypoint_coords::clear();
+        footsteps::reset();
     }
 
     /// 角落小地图交给引擎绘制（与 Xaero 移植版相同）。

@@ -97,7 +97,9 @@ fn apply(host:&dyn ClientHost,base:&str,action:Action,name:&str)->Result<(),&'st
  // either write fails, selection and catalog remain unchanged.
  let next=commit_selection(host.data_files(),base,&before,action,name,||map::checkpoint_for_profile(host))?;
  let mut l=lock(&PROFILES);if l.base!=base{return Err("存档已经切换")}
- l.catalog=Some(next);l.confirmed=confirmed||!matches!(action,Action::Rename(_));Ok(())
+ let changed=next.active!=before.active;
+ l.catalog=Some(next);l.confirmed=confirmed||!matches!(action,Action::Rename(_));drop(l);
+ if changed{crate::footsteps::reset();}Ok(())
 }
 
 struct Modal{base:String,selected:u32,scroll:usize,widgets:Widgets,field:WidgetId,field_rect:[f32;4],error:String}

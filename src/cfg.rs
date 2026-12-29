@@ -54,6 +54,8 @@ pub(crate) struct Cfg {
     pub(crate) perf: bool,
     /// 标点的世界光柱（0.8.2）。
     pub(crate) beam: bool,
+    /// 原版足迹：只显示近期真实移动，关闭立即清空。
+    pub(crate) footsteps:bool,
 }
 
 static CFG: Mutex<Cfg> = Mutex::new(Cfg {
@@ -75,9 +77,20 @@ static CFG: Mutex<Cfg> = Mutex::new(Cfg {
     frame_on: true,
     perf: false,
     beam: true,
+    footsteps:true,
 });
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn toggle_footsteps(host:&dyn ClientHost)->bool{
+    let enabled=!lock(&CFG).footsteps;
+    // Host::set_setting takes &self; the touchscreen can persist the
+    // toggle immediately without deferring a command or changing keybinds.
+    host.set_setting(MOD_ID,"footsteps",if enabled{"true"}else{"false"});
+    if host.setting_bool("footsteps")!=Some(enabled){return false}
+    lock(&CFG).footsteps=enabled;
+    if !enabled{crate::footsteps::reset();}
+    true
+}
 
 pub(crate) fn cfg() -> Cfg {
     *lock(&CFG)
@@ -204,6 +217,7 @@ pub(crate) fn register(r: &mut dyn Registrar) {
              触屏没有键盘，就靠这一下。",
         ),
     );
+    let _=r.register_setting(SettingSpec::toggle("footsteps","地图足迹（最近移动）",true).tooltip("只显示当前档案中最近五分钟实际经过的位置，逐渐淡出。关闭立即清空，不上传、不保存轨迹。"));
     let _ = r.register_setting(
         SettingSpec::toggle("beam", "标点的世界光柱", true).tooltip(
             "每个标点在世界上竖一根像信标那样的光柱（200 格高，越往上越淡），\
@@ -229,6 +243,8 @@ pub(crate) fn refresh(host: &mut dyn ClientHost) {
     c.frame_on = host.setting_bool("frameon").unwrap_or(true);
     c.perf = host.setting_bool("perf").unwrap_or(false);
     c.beam = host.setting_bool("beam").unwrap_or(true);
+    c.footsteps=host.setting_bool("footsteps").unwrap_or(true);
+    let disabled=!c.footsteps;drop(c);if disabled{crate::footsteps::reset();}
 }
 
 /// 每个客户端 tick：不在世界里就归零，在就累加，并定期重读设置。
