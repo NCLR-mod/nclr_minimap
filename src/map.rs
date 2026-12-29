@@ -895,13 +895,39 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     if mobs && is_open(host) && ticks % 10 == 0 {
         scan_markers(host);
     }
-    if cfg::cfg().map&&ticks%4==0&&!export::active() {
+    let cfg=cfg::cfg();
+    if cfg.map&&ticks%4==0&&!export::active()&&(cfg.record_new||cfg.record_existing) {
         // Keep recording the actual explored dimension while browsing an
-        // offline dimension; avoid duplicating the live render scan.
+        // offline dimension; avoid duplicating the live render scan. The
+        // bounded refresh of known cells can still run while the map is open.
         let live_map=is_open(host)&&host.camera().is_some_and(|c|view_dim_of(&lock(&STATE))==c.dimension);
-        if !live_map {background_map(host,ticks as u64);}
+        let (explore,refresh)=recording_work(cfg.record_new,cfg.record_existing,live_map,ticks);
+        if explore||refresh {background_map(host,ticks as u64,explore,refresh);}
     }
 }
+/// Original independent policies for acquiring unknown and refreshing known
+/// map samples. The live fullscreen renderer owns its exploration pass.
+fn recording_work(new:bool,existing:bool,live_map:bool,ticks:u32)->(bool,bool){
+ (new&&!live_map&&ticks%4==0,existing&&ticks%20==4)
+}
+fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(|c|c.color!=0)}
+#[test]fn known_sample_cannot_enter_acquisition_after_disk_restore(){
+ let mut l=Level::new();let a=(1,2);let b=(2,2);let c=(3,2);
+ l.cells.insert(a,Cell{color:0xff223344,..Cell::default()});l.cells.insert(b,Cell::default());
+ assert!(recorded_sample(&l,a));assert!(!recorded_sample(&l,b));assert!(!recorded_sample(&l,c));
+ l.missing.extend([a,b,c]);let mut retry:Vec<_>=l.missing.iter().filter(|k|!recorded_sample(&l,**k)).copied().collect();retry.sort();assert_eq!(retry,vec![b,c]);
+}
+
+#[test]fn recording_settings_are_independent(){
+ assert_eq!(recording_work(true,true,false,4),(true,true));
+ assert_eq!(recording_work(false,true,false,4),(false,true));
+ assert_eq!(recording_work(true,false,false,4),(true,false));
+ assert_eq!(recording_work(false,false,false,4),(false,false));
+ assert_eq!(recording_work(true,true,true,4),(false,true));
+ assert_eq!(recording_work(true,true,false,8),(true,false));
+ assert_eq!(recording_work(false,true,false,8),(false,false));
+}
+
 
 // ── 版面：全是屏幕尺寸的纯函数，画和点时用同一套 ──────────────────────
 
@@ -2044,6 +2070,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
     let q = quantum(step);
     let layer_key=cave.key(q);
+    // The chosen zoom layer remains accurate even when acquisition is paused.
+    st.caches.get_mut(&view_dim).unwrap().q=q;
 
     trim_global(&mut st);
     let ram_available=!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
@@ -2059,7 +2087,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let frame = st.frames;
     // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
     let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
-    let (remaining, total) = if live && cfg.map&&ram_available {
+    let (remaining, total) = if live && cfg.map&&cfg.record_new&&ram_available {
         let player = host.local_player();
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
@@ -2086,7 +2114,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         (0, 0)
     };
 
-    if live && cfg.map && (remaining != total || remaining == 0) {
+    if live && cfg.map && cfg.record_new && (remaining != total || remaining == 0) {
         st.dirty = true;
     }
 
@@ -2731,7 +2759,7 @@ fn scan(
     // 2) 区块没加载的网格点：每 RETRY_EVERY 帧再试一小批（玩家走近了区块才会来）。
     if frame % RETRY_EVERY == 0 {
         let retry: Vec<(i32, i32)> = match cache.levels.get(&key) {
-            Some(level) => level.missing.iter().take(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND}).copied().collect(),
+            Some(level) => level.missing.iter().filter(|k|!recorded_sample(level,**k)).take(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND}).copied().collect(),
             None => Vec::new(),
         };
         if !retry.is_empty() {
@@ -2768,6 +2796,9 @@ fn scan(
     let mut ask: Vec<(i32, i32)> = Vec::new();
     let mut processed = 0usize;
     for grid_key in &keys {
+        // A disk tile may have loaded after the pending list was built. New
+        // acquisition must not turn a known pixel into an implicit refresh.
+        if cache.levels.get(&key).is_some_and(|level|recorded_sample(level,*grid_key)){processed+=1;continue}
         if let Some(cell) = resolve_local(&cache.levels, &others, q, *grid_key) {
             local.push((*grid_key, cell));
             processed += 1;
@@ -5167,7 +5198,8 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
   level.built_cols=-1;
  }
 }
-fn background_map(host:&dyn ClientHost,frame:u64){
+fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
+ if !explore&&!refresh{return}
  let Some(p)=host.local_player()else{return};let Some(world)=p.level(host)else{return};
  let Some(dim)=world.dimension().id(host)else{return};if dim!=crate::profiles::recording_dim(host){return}let Some(pos)=p.entity().position(host)else{return};
  if pos.iter().any(|x|!x.is_finite()){return}
@@ -5178,18 +5210,18 @@ fn background_map(host:&dyn ClientHost,frame:u64){
  let cache=st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim));
  if !cache.seeded{cache.center_x=pos[0];cache.center_z=pos[2];cache.seeded=true;}
  cache.cave.observe(Some(pos[1]));
- let q=if frame%80==0{16}else if frame%20==0{4}else{1};let key=cache.cave.key(q);let prior_q=cache.q;
+ let q=if refresh{1}else if frame%80==0{16}else if frame%20==0{4}else{1};let key=cache.cave.key(q);let prior_q=cache.q;
  // Same layer key as the fullscreen renderer. In particular a fixed layer
  // remains fixed; moving in another dimension cannot relabel these samples.
  let cave=roofed(&dim)&&cache.cave.mode==0;
  restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,1);
- let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);
+ if explore{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
  // explored world. Only ask the host about already loaded chunks.
- if q==1&&frame%20==4{
+ if refresh&&q==1{
     if let Some(level)=cache.levels.get_mut(&key){
         let gx=grid(pos[0],1);let gz=grid(pos[2],1);let n=(frame/20) as i32;
-        let cells:Vec<_>=(0..if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN as i32}else{16}).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|level.cells.get(k).is_some_and(|c|c.color!=0)).collect();
+        let cells:Vec<_>=(0..if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN as i32}else{16}).map(|i|{let k=n.wrapping_mul(16).wrapping_add(i);(gx+k.rem_euclid(17)-8,gz+(k/17).rem_euclid(17)-8)}).filter(|k|recorded_sample(level,*k)).collect();
         if !cells.is_empty(){probe_host(level,host,&world,key,&cells,if cave{Some(pos[1].floor()as i32)}else{None});}
     }
  }

@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.1"
-description = "0.27.1：原版F1隐藏世界地图UI，触控恢复与完整地图摄像视野。"
+version = "0.27.2"
+description = "0.27.2：原版独立控制新区域探索和已记录区域刷新，现有地图安全保留。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "ad30a71a2a97b8df9b31babe9520557d867bbad673ea711373d9bd52cc25b04969af7b0b04c8f5ea0145480d33e029707a6d575f257f50bd92dafe2e8bfe69bc"
+sha512 = "502beda6a67a0546419f7ba11447fd98f3ea004abf40663a05c60d8699268ad466bebfd3ad2911188545065e7f2e0a2cd1ba75b4d9fb7877bfe5abbf7da69881"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
