@@ -41,7 +41,7 @@
 #[path = "map_export.rs"]
 mod export;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use mod_api::client::hud_layout::{Blend, PoseOp};
@@ -644,6 +644,29 @@ static CLOSE: AtomicBool = AtomicBool::new(false);
 /// 一戳角落地图就崩。屏幕栈不能在输入分发的中途换（引擎那边正拿着原来的 `Screen::Playing`
 /// 往下走），跟关闭那条一样，必须回到 tick 里做。M 键那条一直是 tick 里开的，所以没出问题。
 static OPEN: AtomicBool = AtomicBool::new(false);
+// 0 ordinary controls; 1 original F1 clean screenshot; 2 touch-only
+// variant with one visibly available restore button. Not a saved setting.
+static GUI_HIDDEN: AtomicU8 = AtomicU8::new(0);
+fn gui_hidden()->bool { GUI_HIDDEN.load(Ordering::Relaxed)!=0 }
+fn reveal_rect(screen:[f32;2])->[f32;4] { [(screen[0]-42.).max(0.),4.,38_f32.min(screen[0].max(1.)),22.] }
+fn toggle_map_gui(host:&dyn ClientHost,mode:u8){
+    if crate::profiles::is_open(){return}
+    {
+        let mut st=lock(&STATE);
+        if st.dialog.is_some()||st.jump.is_some(){return}
+        st.menu=None;st.info=None;st.selected=None;st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
+    }
+    panel_blur(host);
+    lock(&PANEL_ROWS).clear();lock(&PANEL_DEL).clear();lock(&MARKS).clear();lock(&MENU_HITS).clear();
+    GUI_HIDDEN.store(if gui_hidden(){0}else{mode},Ordering::Relaxed);
+}
+fn hidden_key_allowed(key:&str)->bool {
+    matches!(key,"key.keyboard.escape"|"key.keyboard.m"|"key.keyboard.p"|"key.keyboard.home"|
+        "key.keyboard.equal"|"key.keyboard.keypad.add"|"key.keyboard.minus"|"key.keyboard.keypad.subtract"|
+        "key.keyboard.w"|"key.keyboard.up"|"key.keyboard.s"|"key.keyboard.down"|
+        "key.keyboard.a"|"key.keyboard.left"|"key.keyboard.d"|"key.keyboard.right")
+}
+
 
 /// 待发的传送命令：输入钩子里只拿到 `&dyn ClientHost`（发不了聊天），
 /// 所以先存着，`lib.rs::client_tick_pre` 里用 `&mut dyn ClientHost` 发出去。
@@ -676,6 +699,7 @@ pub(crate) fn request_open() {
 
 /// 打开：默认停在 Player 页（跟随玩家），清掉菜单和对话框。
 pub(crate) fn open(host: &mut dyn ClientHost) {
+    GUI_HIDDEN.store(0,Ordering::Relaxed);
     if !host.mod_screen_open(MAP_SCREEN) {
         return;
     }
@@ -712,6 +736,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
 
 /// 请求关闭（按钮 / M / Esc）。
 pub(crate) fn request_close() {
+    GUI_HIDDEN.store(0,Ordering::Relaxed);
     export::cancel();
     CLOSE.store(true, Ordering::Relaxed);
 }
@@ -884,11 +909,11 @@ fn bar_h(screen: [f32; 2]) -> f32 {
     (screen[1] * 0.09).clamp(40.0, 80.0)
 }
 
-fn map_rect(screen: [f32; 2]) -> [f32; 4] {
-    // 0.6.2：顶部那排维度标签去掉，地图直接铺到屏幕最上面。
-    let bottom = bar_h(screen);
-    [0.0, 0.0, screen[0].max(1.0), (screen[1] - bottom).max(40.0)]
+fn map_rect_mode(screen:[f32;2],hidden:bool)->[f32;4]{
+    let bottom=if hidden{0.0}else{bar_h(screen)};
+    [0.0,0.0,screen[0].max(1.0),(screen[1]-bottom).max(40.0)]
 }
+fn map_rect(screen:[f32;2])->[f32;4]{map_rect_mode(screen,gui_hidden())}
 
 fn bar_rect(screen: [f32; 2]) -> [f32; 4] {
     let h = bar_h(screen);
@@ -1944,6 +1969,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let screen = draw.size();
     *lock(&LAST_SCREEN) = screen;
     if !world_ready(host){
+        GUI_HIDDEN.store(0,Ordering::Relaxed);
         cancel_jump(&mut lock(&STATE),host);
         draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
         let hint=if crate::profiles::needs_choice(host){"请选择当前维度的地图档案，确认前不会记录地形"}else if lock(&STATE).save_error{"地图档案未完成保存，已暂停采集保护旧数据"}else{"正在切换或恢复地图档案…"};
@@ -1960,7 +1986,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     };
     if camera.dimension!=crate::profiles::recording_dim(host){return}
     let cfg = cfg::cfg();
-    let area = map_rect(screen);
+    let hidden=gui_hidden();
+    let area = map_rect_mode(screen,hidden);
     let [rx, ry, rw, rh] = area;
     let mx = rx + rw * 0.5;
     let my = ry + rh * 0.5;
@@ -2278,7 +2305,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // 4) 0.8.6：红圈（实际渲染 LOD 边界）和它的说明文字都去掉了——
     //    看地图时它挡视线，也没人拿它做判断。LOD 数字不再计算（拖动时也不数了）。
     // 还在采样：报个进度，别让人以为卡住了。
-    if remaining > 0 && total > 0 {
+    if !hidden && remaining > 0 && total > 0 {
         let done = total.saturating_sub(remaining);
         let percent = (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0) as i32;
         let label = format!("地图加载中 {}%", percent);
@@ -2300,12 +2327,12 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             draw.fill([x+w-line,y,line,h],0xFF8DDBFF);
         }
     }
-    if st.chunk_armed {
+    if !hidden && st.chunk_armed {
         let rect=chunk_arm_rect(screen);
         let _=draw.widget_button(rect,&Text::literal("拖动选区 · 点此取消"),true,false);
     }
     // 5) 八向方位标。
-    draw_compass(draw, area);
+    if !hidden{draw_compass(draw, area);}
 
     // 6) 路点 + 生物点。
     let show_points = st.show_waypoints;
@@ -2314,7 +2341,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     } else {
         Vec::new()
     };
-    let selected = st.selected.clone();
+    let selected = if hidden{None}else{st.selected.clone()};
     let mut marks: Vec<(String, [f32; 4])> = Vec::new();
     let mut bubbles: Vec<(String, [f32; 2], u32)> = Vec::new();
     for point in &points {
@@ -2369,7 +2396,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             }
             let dxm = mouse[0] - sx;
             let dym = mouse[1] - sy;
-            if hovered.is_none() && dxm * dxm + dym * dym <= 64.0 {
+            if !hidden && hovered.is_none() && dxm * dxm + dym * dym <= 64.0 {
                 hovered = Some((
                     format!(
                         "{}  X {} Z {}",
@@ -2411,7 +2438,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let inside = px >= rx + 9.0 && py >= ry + 9.0 && px <= rx + rw - 9.0 && py <= ry + rh - 9.0;
         if inside {
             player_marker(draw, px, py, camera.yaw);
-        } else if !following {
+        } else if !hidden && !following {
             let hint = "视角已固定 · 按 P 回到你所在的位置";
             let width = draw.text_width(hint);
             draw.fill(
@@ -2426,7 +2453,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     }
 
     // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
-    if filled == 0 && remaining == 0 {
+    if !hidden && filled == 0 && remaining == 0 {
         let hint = if cave.mode == CAVE_FLOOR {
             format!("Y {} 附近暂无已记录的洞穴地面",cave.y)
         } else if cave.mode != 0 {
@@ -2443,6 +2470,14 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     st.frames = st.frames.wrapping_add(1);
     let clock = st.frames;
+    if hidden{
+        drop(st);
+        // Map data overlays stay; widget hit targets, status bar and popups do not.
+        if GUI_HIDDEN.load(Ordering::Relaxed)==2{
+            let _=draw.widget_button(reveal_rect(screen),&Text::literal("F1"),true,false);
+        }
+        return
+    }
     let (tab_now, layer_mode, layer_y, layer_auto_now, grid_now, color_now, slime_now) = (
         st.tab,
         cave.mode,
@@ -2527,6 +2562,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let show_points=lock(&STATE).show_waypoints;
     let _=draw.widget_button(tool_rect(16),&Text::literal("标点"),true,show_points);
     let _=draw.widget_button(tool_rect(17),&Text::literal("跟随"),live,following);
+    let _=draw.widget_button(tool_rect(18),&Text::literal("F1"),true,false);
     // Offline dimension tabs are historical views of the currently selected
     // archive, not permission to record to a different dimension's archive.
     if let Some(name)=crate::profiles::display_name(host){
@@ -4341,6 +4377,14 @@ pub(crate) fn mouse_pressed(
     *lock(&LAST_SCREEN) = screen;
     let point = event.screen.mouse;
     let button = event.button;
+    if gui_hidden()&&world_ready(host){
+        if button==0&&GUI_HIDDEN.load(Ordering::Relaxed)==2&&hit(reveal_rect(screen),point){
+            toggle_map_gui(host,2);
+        }else if button==0{
+            start_map_drag(&mut lock(&STATE),point,screen,0);
+        }
+        event.cancelled=true;return Flow::Cancel
+    }
     if crate::profiles::mouse_pressed(host,screen,point,button,event.modifiers){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){
         if hit(side_rects(screen)[0],point){request_close();}
@@ -4417,7 +4461,7 @@ pub(crate) fn mouse_pressed(
         return Flow::Cancel;
     }
 
-    if lock(&STATE).list_open {
+    if !gui_hidden()&&lock(&STATE).list_open {
         if let Some(ui)=lock(&PANEL_UI).as_mut(){
             if hit(ui.rect,point) {
                 let result=ui.widgets.mouse_pressed(host,point,button,event.modifiers);
@@ -4445,6 +4489,7 @@ pub(crate) fn mouse_pressed(
     if button != 0 {
         return Flow::Continue;
     }
+    if hit(tool_rect(18),point){toggle_map_gui(host,2);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(13),point){if !cfg::toggle_footsteps(host){say("足迹设置保存失败，已保留原设置");}event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(14),point){panel_blur(host);export::toggle(host);event.cancelled=true;return Flow::Cancel;}
@@ -4662,6 +4707,10 @@ pub(crate) fn mouse_released(
     if !is_open(host) {
         return Flow::Continue;
     }
+    if gui_hidden(){
+        let mut st=lock(&STATE);if st.drag.as_ref().is_some_and(|d|d.button==event.button as i32){st.drag=None;}
+        event.cancelled=true;return Flow::Cancel;
+    }
     if crate::profiles::mouse_released(event.button){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
@@ -4689,6 +4738,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
     if !is_open(host) {
         return Flow::Continue;
     }
+    if gui_hidden()&&!lock(&STATE).drag.as_ref().is_some_and(|d|d.button==event.button as i32){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::mouse_dragged(host,event.screen.mouse,event.button){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
@@ -4755,7 +4805,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if lock(&STATE).drag.as_ref().is_some_and(|d|d.chunk.is_some()){
         event.cancelled=true;return Flow::Cancel;
     }
-    if lock(&STATE).list_open&&hit(panel_rect([event.screen.rect[2],event.screen.rect[3]]),event.screen.mouse){
+    if !gui_hidden()&&lock(&STATE).list_open&&hit(panel_rect([event.screen.rect[2],event.screen.rect[3]]),event.screen.mouse){
         if let Some(ui)=lock(&PANEL_UI).as_mut(){panel_move(ui,-(event.scroll[1].signum()as i32));}
         event.cancelled=true;return Flow::Cancel;
     }
@@ -4786,6 +4836,8 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if !is_open(host) {
         return Flow::Continue;
     }
+    if event.key=="key.keyboard.f1"{if world_ready(host){toggle_map_gui(host,1);}event.cancelled=true;return Flow::Cancel;}
+    if gui_hidden()&&!hidden_key_allowed(event.key){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::key(host,event.key,event.modifiers){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){if event.key=="key.keyboard.escape"||event.key=="key.keyboard.m"{request_close();}event.cancelled=true;return Flow::Cancel;}
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
@@ -4944,6 +4996,7 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     if !is_open(host) {
         return Flow::Continue;
     }
+    if gui_hidden(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::char_typed(host,event.c){event.cancelled=true;return Flow::Cancel;}
     if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
@@ -5435,4 +5488,16 @@ fn chunk_selection_geometry_is_negative_safe_bounded_and_scoped(){
  }
  assert_eq!(horizontal_distance([0.,80.,0.],[3.,4.]),Some(5.));
  assert_eq!(horizontal_distance([f64::NAN,0.,0.],[1.,1.]),None);
+}
+
+#[cfg(test)]
+#[test]
+fn xaero_clean_map_f1_uses_full_area_and_blocks_hidden_edit_controls(){
+    let screen=[320.0,240.0];
+    let ordinary=map_rect_mode(screen,false);let clean=map_rect_mode(screen,true);
+    assert!(ordinary[3]<clean[3]);assert_eq!(clean,[0.,0.,320.,240.]);
+    assert!(hit(clean,[160.,239.]));assert!(!hit(ordinary,[160.,239.]));
+    let r=reveal_rect(screen);assert!(r[0]>=0.&&r[0]+r[2]<=screen[0]&&r[1]+r[3]<=screen[1]);
+    for k in ["key.keyboard.escape","key.keyboard.m","key.keyboard.p","key.keyboard.w","key.keyboard.minus"]{assert!(hidden_key_allowed(k))}
+    for k in ["key.keyboard.delete","key.keyboard.k","key.keyboard.n","key.keyboard.l","key.keyboard.tab","key.keyboard.h"]{assert!(!hidden_key_allowed(k))}
 }

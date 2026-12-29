@@ -86,3 +86,9 @@ NCLR / Horizon 客户端模组：角落小地图、全屏世界地图、路点�
 - 基于官方 [Xaero World Map](https://www.curseforge.com/minecraft/mc-mods/xaeros-world-map) 的公开功能描述独立实现，不复制它的代码或资源；当时尚未实现多地图实例手动管理、完整外部地图文件导入与渲染风格细节；多地图档案自 0.20.0 起提供。
 
 - 修复长存档名称截断稳定后缀导致的地形缓存串档：完整世界键散列命名，只有明确不截断的旧文件能迁移；无法确认归属的旧文件保留原样。
+
+## 0.27.1 - Xaero F1 clean map
+
+Author changelog: https://chocolateminecraft.com/update.php?mod_id=2 (F1 hides/unhides world map GUI). F1 now hides map controls, status bar, compass, popups and waypoint editing hit targets while preserving the full-screen terrain, optional overlays, player and waypoint markers. Panning/zoom and close still work; hidden editing keys/right-click menus cannot act. Touch F1 button enters the same clean mode with one visible restore button, while physical F1 is chrome-free. Restore resets only ephemeral input widgets, not map archive, waypoints or view.
+
+Tests: 46/46 native; 13.59s WASM; official HMOD, 3 stdlibs, API/init/registration; 16 ZIP entries CRC, ten Rust files/manifest/icon/lock match. SHA256 9516710bb33a28a41d5ef0827a0b5af25ec4be0f26a2c86a83f5ee7960b125b1. iOS F1 delivery/touch behavior and screenshot appearance still need real testing.
