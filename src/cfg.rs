@@ -57,6 +57,7 @@ pub(crate) struct Cfg {
     /// 原版足迹：只显示近期真实移动，关闭立即清空。
     pub(crate) footsteps:bool,
     /// World map archival recording policies, separate from live minimap.
+    pub(crate) show_disabled_points:bool,
     pub(crate) record_new:bool,
     pub(crate) record_existing:bool,
 }
@@ -81,6 +82,7 @@ static CFG: Mutex<Cfg> = Mutex::new(Cfg {
     perf: false,
     beam: true,
     footsteps:true,
+    show_disabled_points:true,
     record_new:true,
     record_existing:true,
 });
@@ -95,6 +97,13 @@ pub(crate) fn toggle_footsteps(host:&dyn ClientHost)->bool{
     lock(&CFG).footsteps=enabled;
     if !enabled{crate::footsteps::reset();}
     true
+}
+
+pub(crate) fn toggle_disabled_list(host:&dyn ClientHost)->bool{
+    let enabled=!lock(&CFG).show_disabled_points;
+    host.set_setting(MOD_ID,"show_disabled_points",if enabled{"true"}else{"false"});
+    if host.setting_bool("show_disabled_points")!=Some(enabled){return false}
+    lock(&CFG).show_disabled_points=enabled;true
 }
 
 pub(crate) fn cfg() -> Cfg {
@@ -223,6 +232,7 @@ pub(crate) fn register(r: &mut dyn Registrar) {
         ),
     );
     // Xaero World Map b1.3 offers independent exploration and refresh toggles.
+    let _=r.register_setting(SettingSpec::toggle("show_disabled_points","路点列表：显示已禁用标点",true).tooltip("只影响列表，不会在地图或世界光柱中重新显示禁用的标点。"));
     let _=r.register_setting(SettingSpec::toggle("record_new","世界地图：记录新区域",true).tooltip("关闭后，未记录的世界地图区域不再探索；已存地图仍可读取与缩放。仅影响世界地图记录，不关闭实时小地图。"));
     let _=r.register_setting(SettingSpec::toggle("record_existing","世界地图：刷新已记录区域",true).tooltip("关闭后，已记录的地图像素不会被主动更新。两个选项都关闭时只浏览已存地图，不删除任何存档。"));
     let _=r.register_setting(SettingSpec::toggle("footsteps","地图足迹（最近移动）",true).tooltip("只显示当前档案中最近五分钟实际经过的位置，逐渐淡出。关闭立即清空，不上传、不保存轨迹。"));
@@ -252,6 +262,7 @@ pub(crate) fn refresh(host: &mut dyn ClientHost) {
     c.perf = host.setting_bool("perf").unwrap_or(false);
     c.beam = host.setting_bool("beam").unwrap_or(true);
     c.footsteps=host.setting_bool("footsteps").unwrap_or(true);
+    c.show_disabled_points=host.setting_bool("show_disabled_points").unwrap_or(true);
     c.record_new=host.setting_bool("record_new").unwrap_or(true);
     c.record_existing=host.setting_bool("record_existing").unwrap_or(true);
     let disabled=!c.footsteps;drop(c);if disabled{crate::footsteps::reset();}

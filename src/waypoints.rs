@@ -29,6 +29,8 @@ pub(crate) struct Waypoint {
     pub(crate) dim: String,
     /// 0.14.0：Xaero 路点图标（0 首字母 / 1 星 / 2 心 / 3 旗帜 / 4 家 / 5 骷髅 / 6 菱形 / 7 十字）。
     pub(crate) icon: u8,
+    /// Disabled points remain in the archive and editor, but are never drawn.
+    pub(crate) disabled: bool,
 }
 
 pub(crate) const ICON_NAMES: [&str; 8] = ["首字母", "星标", "爱心", "旗帜", "家", "骷髅", "菱形", "十字"];
@@ -69,6 +71,7 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
             .and_then(|raw| raw.trim().parse::<u8>().ok())
             .unwrap_or(0)
             % ICON_NAMES.len() as u8;
+        let disabled = match parts.next().map(str::trim) { None | Some("") | Some("0") => false, Some("1") => true, _=>return None };
         out.push(Waypoint {
             name: if name.trim().is_empty() {
                 "标点".to_string()
@@ -79,23 +82,25 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
             color,
             dim,
             icon,
+            disabled,
         });
     }
     Some(out)
 }
 
 fn render_points(list: &[Waypoint]) -> String {
-    let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)\n");
+    let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)|禁用(0/1)\n");
     for point in list.iter() {
         text.push_str(&format!(
-            "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}\n",
+            "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}|{}\n",
             point.name.replace('|', "_"),
             point.pos[0],
             point.pos[1],
             point.pos[2],
             point.color,
             point.dim,
-            point.icon
+            point.icon,
+            u8::from(point.disabled)
         ));
     }
     text
@@ -172,7 +177,7 @@ pub(crate) fn distinct_dimensions(max:usize)->Vec<String>{
 /// 当前维度该显示的路点（角落小地图用）。
 pub(crate) fn visible(host: &dyn ClientHost) -> Vec<Waypoint> {
     if !active_for(host){return Vec::new()}
-    in_dim(&dimension(host))
+    enabled_in_dim(&dimension(host))
 }
 
 /// 某一维度该显示的路点：同名维度 + 没写维度的（大地图按标签页取）。
@@ -182,6 +187,11 @@ pub(crate) fn in_dim(dim: &str) -> Vec<Waypoint> {
         .filter(|point| point.dim.is_empty() || dim.is_empty() || point.dim == dim)
         .cloned()
         .collect()
+}
+
+fn point_visible(p:&Waypoint,dim:&str)->bool{!p.disabled&&(p.dim.is_empty()||dim.is_empty()||p.dim==dim)}
+pub(crate) fn enabled_in_dim(dim: &str) -> Vec<Waypoint> {
+    lock(&LIST).iter().filter(|p|point_visible(p,dim)).cloned().collect()
 }
 
 /// 0.13.0：这个位置附近是否已经有自动死亡点（避免重复创建）。
@@ -230,7 +240,7 @@ pub(crate) fn add_named_icon(
         let base=if clean.trim().is_empty(){format!("标点 {}",list.len()+1)}else{clean.trim().to_owned()};
         let mut name=base.clone();let mut suffix=2;
         while list.iter().any(|p|p.name==name){name=format!("{base} {suffix}");suffix+=1;}
-        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8});Some(name)
+        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8,disabled:false});Some(name)
     })
 }
 
@@ -252,6 +262,11 @@ pub(crate) fn update(
         while list.iter().enumerate().any(|(i,p)|i!=index&&p.name==final_name){final_name=format!("{base} {suffix}");suffix+=1;}
         let p=&mut list[index];p.name=final_name.clone();p.pos=pos;p.color=color;p.dim=dim.to_owned();p.icon=icon%ICON_NAMES.len()as u8;Some(final_name)
     })
+}
+
+/// Toggle the saved point atomically; a failed write leaves every renderer unchanged.
+pub(crate) fn toggle_disabled(host:&dyn ClientHost,name:&str)->Option<bool>{
+    edit(host,|list|{let p=list.iter_mut().find(|p|p.name==name)?;p.disabled=!p.disabled;Some(p.disabled)})
 }
 
 /// 0.14.0：轮换标点图标（Xaero 路点图标样式），返回新的图标编号。
@@ -299,12 +314,21 @@ mod tests {
   fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
   fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("must not delete unscoped archive")}
  }
- fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4}}
+ fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4,disabled:false}}
  #[test]fn legacy_and_precise_waypoints_keep_coordinate_precision(){
   let old=parse_points("Home|-32.50|64.00|127.25|FFFFAA00|minecraft:overworld|4").unwrap();
   assert_eq!(old[0].pos,[-32.5,64.,127.25]);let mut p=point("Precise");p.pos=[-123.456789,64.0625,0.123456];p.dim="custom:dimension".into();
   let result=parse_points(&render_points(&[p.clone()])).unwrap();
   assert_eq!(result[0].pos,p.pos);assert_eq!(result[0].dim,p.dim);assert_eq!(result[0].icon,4);
+ }
+ #[test]fn disabled_waypoint_roundtrip_and_failed_edit(){
+  let f=Files::default();let key="sp_A_1234";let mut list=vec![point("Home"),point("Mine")];let path=scoped_path(key).unwrap();
+  f.write(&path,render_points(&list).as_bytes()).unwrap();
+  assert!(!parse_points("Home|0|64|0|FFFFAA00|minecraft:overworld|4").unwrap()[0].disabled);
+  f.fail.set(true);assert!(transact(&f,key,&mut list,|l|{l[0].disabled=true;Some(())}).is_none());assert!(!list[0].disabled);
+  f.fail.set(false);assert!(transact(&f,key,&mut list,|l|{l[0].disabled=true;Some(())}).is_some());
+  let saved=read_points(&f,key).unwrap();assert!(saved[0].disabled);assert!(!saved[1].disabled);assert_eq!(saved[0].name,"Home");assert!(!point_visible(&saved[0],"minecraft:overworld"));assert!(point_visible(&saved[1],"minecraft:overworld"));assert!(!point_visible(&saved[1],"minecraft:the_nether"));
+  assert!(parse_points("Home|0|64|0|FFFFAA00|minecraft:overworld|4|bad").is_none());
  }
  #[test]fn failed_waypoint_write_rolls_back_memory_and_disk(){
   let f=Files::default();let key="sp_A_1234";let other="sp_B_5678";let mut list=vec![point("Home")];

@@ -166,16 +166,17 @@ const MENU_ITEMS: [&str; 6] = [
 const MENU_ACTIONS: [u8; 6] = [0, 1, 2, 3, 7, 9];
 
 /// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、换图标、分享、删除。
-const MENU_ITEMS_WAYPOINT: [&str; 7] = [
+const MENU_ITEMS_WAYPOINT: [&str; 8] = [
     "定位到标点（不传送）",
     "传送到这里",
     "传送到对应维度",
     "编辑标点",
     "切换标点图标",
     "分享标点到聊天栏",
+    "禁用标点",
     "删除标点",
 ];
-const MENU_ACTIONS_WAYPOINT: [u8; 7] = [8, 3, 2, 5, 6, 7, 4];
+const MENU_ACTIONS_WAYPOINT: [u8; 8] = [8, 3, 2, 5, 6, 7, 12, 4];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -616,18 +617,22 @@ fn panel_rect(screen:[f32;2])->[f32;4]{
  [(screen[0]-width-8.).max(6.),my+8.,width,(mh-16.).max(80.)]
 }
 fn panel_field_rect(screen:[f32;2])->[f32;4]{let[x,y,w,_]=panel_rect(screen);[x+6.,y+20.,(w-12.).max(8.),20.]}
-fn panel_nav_rects(screen:[f32;2])->[[f32;4];2]{let[x,y,w,h]=panel_rect(screen);[[x+6.,y+h-23.,38.,18.],[x+w-44.,y+h-23.,38.,18.]]}
+fn panel_nav_rects(screen:[f32;2])->[[f32;4];3]{let[x,y,w,h]=panel_rect(screen);let slot=((w-16.)/3.).max(1.);[[x+4.,y+h-23.,slot,18.],[x+8.+slot,y+h-23.,slot,18.],[x+12.+2.*slot,y+h-23.,slot,18.]]}
 fn panel_blur(host:&dyn ClientHost){if let Some(ui)=lock(&PANEL_UI).as_mut(){ui.widgets.set_focus(host,None);}}
 fn panel_reset(host:&dyn ClientHost){panel_blur(host);*lock(&PANEL_UI)=None;}
 fn panel_move(ui:&mut PanelUi,delta:i32){ui.scroll=(ui.scroll as i64+i64::from(delta)).clamp(0,ui.total.saturating_sub(ui.shown)as i64)as usize;}
+fn panel_point_matches(p:&waypoints::Waypoint,query:&str,show_disabled:bool)->bool{
+ (show_disabled||!p.disabled)&&waypoint_matches(p,query)
+}
 fn waypoint_matches(p:&waypoints::Waypoint,query:&str)->bool{
  let q=query.trim().to_lowercase();if q.is_empty(){return true}
- p.name.to_lowercase().contains(&q)||p.dim.to_lowercase().contains(&q)||dimension_name(&p.dim).contains(&q)
+ let name=p.name.to_lowercase();let initials:String=name.split(|c:char|!c.is_alphanumeric()).filter_map(|w|w.chars().next()).collect();
+ name.contains(&q)||initials.contains(&q)||p.dim.to_lowercase().contains(&q)||dimension_name(&p.dim).contains(&q)
  ||format!("{} {} {}",p.pos[0].floor()as i32,p.pos[1].floor()as i32,p.pos[2].floor()as i32).contains(&q)
 }
 
-/// 路点面板里每行右侧那个删除按钮的矩形（0.8.0：触屏没有 Delete 键，必须有个按钮）。
-static PANEL_DEL: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
+/// 独立启停按钮；菜单仍提供删除动作。
+static PANEL_TOGGLE: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
 /// 地图上每颗路点徽标的矩形（点它选中）。
 static MARKS: Mutex<Vec<(String, [f32; 4])>> = Mutex::new(Vec::new());
 /// 右键菜单每一条现在占的矩形，右边是动作号。
@@ -657,7 +662,7 @@ fn toggle_map_gui(host:&dyn ClientHost,mode:u8){
         st.menu=None;st.info=None;st.selected=None;st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
     }
     panel_blur(host);
-    lock(&PANEL_ROWS).clear();lock(&PANEL_DEL).clear();lock(&MARKS).clear();lock(&MENU_HITS).clear();
+    lock(&PANEL_ROWS).clear();lock(&PANEL_TOGGLE).clear();lock(&MARKS).clear();lock(&MENU_HITS).clear();
     GUI_HIDDEN.store(if gui_hidden(){0}else{mode},Ordering::Relaxed);
 }
 fn hidden_key_allowed(key:&str)->bool {
@@ -1792,7 +1797,7 @@ fn cancel_world_actions(){
     {let mut st=lock(&STATE);st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
       if st.menu.as_ref().is_some_and(|m|m.chunk_range.is_some()){st.menu=None;}}
     *lock(&PENDING_TP)=None;*lock(&LANDING)=None;
-    lock(&PANEL_DEL).clear();lock(&PANEL_ROWS).clear();
+    lock(&PANEL_TOGGLE).clear();lock(&PANEL_ROWS).clear();
 }
 /// Resolve on every client tick, not just every twentieth tick: a new world can
 /// render/scan before the next periodic check. Never discard memory until the
@@ -2365,7 +2370,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // 6) 路点 + 生物点。
     let show_points = st.show_waypoints;
     let points = if cfg.waypoints && show_points {
-        waypoints::in_dim(&view_dim)
+        waypoints::enabled_in_dim(&view_dim)
     } else {
         Vec::new()
     };
@@ -2639,7 +2644,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let rows = if lock(&STATE).list_open {
         draw_panel(draw,host,screen,&waypoints::in_dim(""),selected.as_deref(),camera.position,&camera.dimension,mouse)
     } else {
-        lock(&PANEL_DEL).clear();
+        lock(&PANEL_TOGGLE).clear();
         Vec::new()
     };
     *lock(&PANEL_ROWS) = rows;
@@ -3353,8 +3358,9 @@ fn draw_panel(
     let ui=state.as_mut().unwrap();
     let query=ui.widgets.text_field(ui.field).map(|f|f.value().to_string()).unwrap_or_default();
     if query!=ui.last{ui.last=query.clone();ui.scroll=0;}
-    if let Some(f)=ui.widgets.text_field_mut(ui.field){f.suggestion=query.is_empty().then(||"搜索名称 / 维度 / 坐标".into());}
-    let mut filtered:Vec<_>=points.iter().filter(|p|waypoint_matches(p,&query)).collect();
+    if let Some(f)=ui.widgets.text_field_mut(ui.field){f.suggestion=query.is_empty().then(||"搜索名称 / 首字母 / 坐标".into());}
+    let show_disabled=cfg::cfg().show_disabled_points;
+    let mut filtered:Vec<_>=points.iter().filter(|p|panel_point_matches(p,&query,show_disabled)).collect();
     filtered.sort_by(|a,b|(a.dim!=current_dim,a.name.to_lowercase()).cmp(&(b.dim!=current_dim,b.name.to_lowercase())));
     ui.total=filtered.len();
     ui.shown=((ph-72.)/ROW_H).floor().max(1.)as usize;
@@ -3365,7 +3371,7 @@ fn draw_panel(
     draw.text(&format!("{}/{}",ui.total,points.len()), [px+width-55.,py+6.],TEXT_DIM,false);
     let _=ui.widgets.draw(draw,host,mouse);
     let mut rows = Vec::new();
-    let mut dels = Vec::new();
+    let mut toggles = Vec::new();
     let mut y=py+44.;
     for point in filtered.into_iter().skip(ui.scroll).take(ui.shown) {
         if y + ROW_H > py + ph - 26.0 {
@@ -3375,44 +3381,35 @@ fn draw_panel(
             draw.fill([px + 3.0, y - 2.0, width - 6.0, ROW_H - 2.0], 0x80_2C_5B_39);
         }
         // 0.15.0：列表里也画真正的标点徽标（配色块 + 图标/首字母），和地图上一致。
-        waypoint_badge_sized(draw, px + 13.0, y + 9.0, point.color, point.icon, &point.name, 11.0);
-        let name: String = point.name.chars().take(14).collect();
-        draw.text(&name, [px + 22.0, y + 1.0], TEXT, true);
-        draw.text(
-            &format!(
-                "{} / Y {} / {}",
-                point.pos[0].floor() as i32,
-                point.pos[1].floor() as i32,
-                point.pos[2].floor() as i32
-            ),
-            [px + 22.0, y + 10.0],
-            TEXT_DIM,
-            false,
-        );
-        // 每行右侧一个删除按钮（原版 widget_button）：触屏点它就能删，不用键盘。
+        waypoint_badge_sized(draw, px + 13.0, y + 9.0, if point.disabled{0xFF777777}else{point.color}, point.icon, &point.name, 11.0);
         let del = [px + width - 28.0, y - 1.0, 22.0, 18.0];
-        // 0.8.5：名字右边补一段到玩家的水平距离（右对齐到删除按钮左侧）。
-        let dx = point.pos[0] - eye[0];
-        let dz = point.pos[2] - eye[2];
-        let dist = (dx * dx + dz * dz).sqrt().round() as i64;
-        let dist_text=if point.dim.is_empty()||point.dim==current_dim{format!("{} 格",dist)}else{dimension_name(&point.dim).to_string()};
-        let dist_w = draw.text_width(&dist_text);
-        let dist_x = (px + width - 34.0 - dist_w).max(px + 22.0 + draw.text_width(&name) + 4.0);
-        draw.text(&dist_text, [dist_x, y + 1.0], GOLD, true);
-        let shown = if selected == Some(point.name.as_str()) { "!" } else { "x" };
-        let _ = draw.widget_button(del, &Text::literal(shown), true, false);
-        dels.push((point.name.clone(), del));
+        let dx = point.pos[0] - eye[0];let dz = point.pos[2] - eye[2];
+        let dist=(dx*dx+dz*dz).sqrt().round() as i64;
+        let distance=if point.dim.is_empty()||point.dim==current_dim{format!("{} 格",dist)}else{dimension_name(&point.dim).to_string()};
+        let right=px+width-34.;
+        let space=(right-(px+22.)).max(1.);
+        let dist_text=fit_text(draw,&distance,(space*0.38).max(1.));
+        let dist_x=right-draw.text_width(&dist_text);
+        let name=fit_text(draw,&point.name,(dist_x-px-26.).max(1.));
+        draw.text(&name,[px+22.,y+1.],if point.disabled{TEXT_DIM}else{TEXT},true);
+        draw.text(&dist_text,[dist_x,y+1.],if point.disabled{TEXT_DIM}else{GOLD},true);
+        let coords=fit_text(draw,&format!("{} / Y {} / {}",point.pos[0].floor()as i32,point.pos[1].floor()as i32,point.pos[2].floor()as i32),space);
+        draw.text(&coords,[px+22.,y+10.],TEXT_DIM,false);
+        let shown = if point.disabled { "○" } else { "✓" };
+        let _ = draw.widget_button(del, &Text::literal(shown), true, hit(del,mouse));
+        toggles.push((point.name.clone(), del));
         rows.push((
             point.name.clone(),
             [px + 3.0, y - 2.0, width - 32.0, ROW_H - 2.0],
         ));
         y += ROW_H;
     }
-    if rows.is_empty(){draw.text(if query.is_empty(){"轻点地图建标点"}else{"未找到匹配标点"},[px+10.,py+48.],TEXT_DIM,false);}
+    if rows.is_empty(){draw.text(if !show_disabled&&!points.is_empty(){"无匹配启用标点"}else if query.is_empty(){"轻点地图建标点"}else{"未找到匹配标点"},[px+10.,py+48.],TEXT_DIM,false);}
     let nav=panel_nav_rects(screen);
     let _=draw.widget_button(nav[0],&Text::literal("上一页"),ui.scroll>0,hit(nav[0],mouse));
     let _=draw.widget_button(nav[1],&Text::literal("下一页"),ui.scroll+ui.shown<ui.total,hit(nav[1],mouse));
-    *lock(&PANEL_DEL) = dels;
+    let _=draw.widget_button(nav[2],&Text::literal(if show_disabled{"全部"}else{"启用"}),true,hit(nav[2],mouse));
+    *lock(&PANEL_TOGGLE) = toggles;
     rows
 }
 
@@ -3646,7 +3643,8 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
     let mut hits = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let iy = y + header + index as f32 * row_h;
-        draw.text(item, [x + 14.0, iy + (row_h-10.0).max(0.0)*0.5], 0xFF_E9_ED_F1, true);
+        let label=if actions[index]==12&&menu.waypoint.as_deref().and_then(waypoints::find).is_some_and(|p|p.disabled){"启用标点"}else{*item};
+        draw.text(label, [x + 14.0, iy + (row_h-10.0).max(0.0)*0.5], 0xFF_E9_ED_F1, true);
         hits.push((actions[index], [x + 6.0, iy, width - 12.0, row_h]));
     }
     drop(st);
@@ -4185,6 +4183,14 @@ fn center_waypoint(name:&str){
  st.terrain=Terrain::new();st.selected=Some(name.to_string());st.dirty=true;
   st.drag=None;st.chunk_selection=None;st.chunk_armed=false;
 }
+fn toggle_point(host:&dyn ClientHost,name:&str){
+    match waypoints::toggle_disabled(host,name){
+        Some(disabled)=>{if disabled{let mut st=lock(&STATE);if st.selected.as_deref()==Some(name){st.selected=None;}}
+            say(if disabled{"标点已禁用（保留记录）"}else{"标点已启用"});},
+        None=>say("标点状态保存失败，原记录保留"),
+    }
+    lock(&PANEL_ROWS).clear();lock(&PANEL_TOGGLE).clear();lock(&MARKS).clear();
+}
 fn run_menu(host: &dyn ClientHost, action: u8) {
     let (menu, current, archive) = {
         let mut st = lock(&STATE);
@@ -4205,6 +4211,7 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
         return;
     }
     match action {
+        12=>{if let Some(name)=menu.waypoint{toggle_point(host,&name);}},
         9=>{let mut st=lock(&STATE);st.chunk_selection=None;st.drag=None;st.chunk_armed=true;}
         8=>{if let Some(name)=menu.waypoint{center_waypoint(&name);say("已定位标点（未传送）");}},
         0 => {
@@ -4501,6 +4508,7 @@ pub(crate) fn mouse_pressed(
             let nav=panel_nav_rects(screen);
             if button==0&&hit(nav[0],point){panel_move(ui,-(ui.shown.max(1)as i32));event.cancelled=true;return Flow::Cancel;}
             if button==0&&hit(nav[1],point){panel_move(ui,ui.shown.max(1)as i32);event.cancelled=true;return Flow::Cancel;}
+            if button==0&&hit(nav[2],point){if cfg::toggle_disabled_list(host){ui.scroll=0;lock(&PANEL_ROWS).clear();lock(&PANEL_TOGGLE).clear();}else{say("路点列表设置保存失败");}event.cancelled=true;return Flow::Cancel;}
         }
     }
     // Right-click on a waypoint opens its menu immediately; otherwise ARM a
@@ -4552,7 +4560,7 @@ pub(crate) fn mouse_pressed(
     if hit(side[1], point) {
         let mut st = lock(&STATE);
         st.list_open = !st.list_open;
-        let closed=!st.list_open;drop(st);if closed{panel_blur(host);}
+        let closed=!st.list_open;drop(st);if closed{panel_blur(host);lock(&PANEL_ROWS).clear();lock(&PANEL_TOGGLE).clear();}
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -4661,25 +4669,16 @@ pub(crate) fn mouse_pressed(
         event.cancelled = true;
         return Flow::Cancel;
     }
-    // 路点行右侧的删除按钮：触屏删标点（以前只绑键盘 Delete / K，iPad 根本删不掉）。
+    // 路点行右侧启停按钮，不会删除记录。
     let del = {
-        let dels = lock(&PANEL_DEL);
+        let dels = lock(&PANEL_TOGGLE);
         dels.iter()
             .find(|(_, rect)| hit(*rect, point))
             .map(|(name, _)| name.clone())
     };
-    if button==0 && let Some(name) = del {
-        match waypoints::remove(host, &name) {
-            Some(gone) => {
-                let mut st = lock(&STATE);
-                if st.selected.as_deref() == Some(name.as_str()) {
-                    st.selected = None;
-                }
-                drop(st);
-                say(&format!("已删除 {}", gone.name));
-            }
-            None => say("标点未删除（原记录保留）"),
-        }
+    let list_open=lock(&STATE).list_open;
+    if button==0 && list_open && let Some(name) = del {
+        toggle_point(host,&name);
         event.cancelled = true;
         return Flow::Cancel;
     }
@@ -5258,10 +5257,20 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  assert!(!can_open_layer(&c,(100,0,0)));assert!(can_open_layer(&c,(1,0,0)));
 }
 
+#[test]fn waypoint_panel_filter_controls_stay_inside_sidebar(){
+ for screen in [[320.,180.],[480.,270.],[854.,480.],[1920.,1080.]]{
+  let [x,y,w,h]=panel_rect(screen);let r=panel_nav_rects(screen);
+  for a in r{assert!(a[0]>=x && a[1]>=y && a[0]+a[2]<=x+w && a[1]+a[3]<=y+h);}
+  for pair in r.windows(2){assert!(pair[0][0]+pair[0][2]<=pair[1][0]);}
+ }
+}
+
 #[test]fn waypoint_search_supports_names_dimensions_and_positions(){
- let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4};
+ let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4,disabled:false};
  for q in ["","home","HOME","主基地","主世界","overworld","-35","64 120"]{assert!(waypoint_matches(&p,q),"{q}");}
  assert!(!waypoint_matches(&p,"不存在的标点"));
+ let mut p=p;p.name="Home Base".into();assert!(waypoint_matches(&p,"hb"));
+ assert!(panel_point_matches(&p,"HB",false));p.disabled=true;assert!(!panel_point_matches(&p,"HB",false));assert!(panel_point_matches(&p,"HB",true));
 }
 
 #[test]fn similar_long_save_names_do_not_share_terrain_cache(){
