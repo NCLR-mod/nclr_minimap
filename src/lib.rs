@@ -89,11 +89,13 @@ impl Hooks for MinimapMod {
         profiles::close(host);
         profiles::invalidate();
         footsteps::pause();
+        waypoints::clear_temporary();
     }
     fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
         map::checkpoint_lifecycle(host);
         waypoint_coords::clear();
         footsteps::reset();
+        waypoints::clear_temporary();
     }
 
     /// 角落小地图交给引擎绘制（与 Xaero 移植版相同）。

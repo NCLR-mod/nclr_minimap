@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.3"
-description = "0.27.3：原版路点独立启停、已禁用标点筛选与首字母搜索，保留旧存档。"
+version = "0.27.4"
+description = "0.27.4：原版临时路点、独立存档与永久保存转换，保留旧存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "5805a295dd00c72739bf63522f975caa71469b478b37d5c6d110ff022558f5dd2d25f7b280d2564744d76eb77c47c7892d2764540a1cd4f3f8b0498d1722e092"
+sha512 = "9b7539258ac847e9fc7d481537a1c2d823acd935fd057d304fb7f07ff44ffe1019aa5fab892f4b7d2493bc6448e302fa1ed9503fd24c04bf0981249a134ca2b9"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

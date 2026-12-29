@@ -155,15 +155,16 @@ const PANEL_LINE: u32 = 0xFF_39_46_5A;
 const MENU_BG: u32 = 0xF2_1B_22_2B;
 
 /// 右键菜单的条目（0.14.0：新增"分享坐标到聊天栏"，像 Xaero 一样把坐标发给队友）。
-const MENU_ITEMS: [&str; 6] = [
+const MENU_ITEMS: [&str; 7] = [
     "区块与区域信息",
     "创建标点",
+    "创建临时标点 (+)",
     "传送到对应维度",
     "传送到这里",
     "分享坐标到聊天栏",
     "选择区块范围（触屏拖动）",
 ];
-const MENU_ACTIONS: [u8; 6] = [0, 1, 2, 3, 7, 9];
+const MENU_ACTIONS: [u8; 7] = [0, 1, 13, 2, 3, 7, 9];
 
 /// 0.11.3：点已有标点（面板行或地图徽标）弹的小菜单——可传送、编辑、换图标、分享、删除。
 const MENU_ITEMS_WAYPOINT: [&str; 8] = [
@@ -177,6 +178,8 @@ const MENU_ITEMS_WAYPOINT: [&str; 8] = [
     "删除标点",
 ];
 const MENU_ACTIONS_WAYPOINT: [u8; 8] = [8, 3, 2, 5, 6, 7, 12, 4];
+const MENU_ITEMS_TEMPORARY:[&str;9]=["定位到标点（不传送）","传送到这里","传送到对应维度","编辑标点","切换标点图标","分享标点到聊天栏","禁用标点","保存为永久标点","删除临时标点"];
+const MENU_ACTIONS_TEMPORARY:[u8;9]=[8,3,2,5,6,7,12,14,4];
 
 #[derive(Clone, Copy, Default)]
 struct Cell {
@@ -2390,7 +2393,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         waypoint_badge(draw, sx, sy, point.color, point.icon, &point.name, picked);
         marks.push((point.name.clone(), [sx - 6.0, sy - 6.0, 12.0, 12.0]));
         if !picked {
-            let label: String = point.name.chars().take(12).collect();
+            let label: String = if point.temporary{format!("临 · {}",point.name.chars().take(10).collect::<String>())}else{point.name.chars().take(12).collect()};
             let tw = draw.text_width(&label);
             let lx = if sx + 8.0 + tw <= rx + rw - 4.0 {
                 sx + 8.0
@@ -3390,7 +3393,8 @@ fn draw_panel(
         let space=(right-(px+22.)).max(1.);
         let dist_text=fit_text(draw,&distance,(space*0.38).max(1.));
         let dist_x=right-draw.text_width(&dist_text);
-        let name=fit_text(draw,&point.name,(dist_x-px-26.).max(1.));
+        let display=if point.temporary{format!("临 · {}",point.name)}else{point.name.clone()};
+        let name=fit_text(draw,&display,(dist_x-px-26.).max(1.));
         draw.text(&name,[px+22.,y+1.],if point.disabled{TEXT_DIM}else{TEXT},true);
         draw.text(&dist_text,[dist_x,y+1.],if point.disabled{TEXT_DIM}else{GOLD},true);
         let coords=fit_text(draw,&format!("{} / Y {} / {}",point.pos[0].floor()as i32,point.pos[1].floor()as i32,point.pos[2].floor()as i32),space);
@@ -3614,7 +3618,9 @@ fn draw_menu(draw: &mut dyn DrawContext, screen: [f32; 2]) {
         return;
     }
     let waypoint_menu = menu.waypoint.is_some();
-    let (items, actions): (&[&str], &[u8]) = if waypoint_menu {
+    let (items, actions): (&[&str], &[u8]) = if menu.waypoint.as_deref().and_then(waypoints::find).is_some_and(|p|p.temporary){
+        (&MENU_ITEMS_TEMPORARY,&MENU_ACTIONS_TEMPORARY)
+    } else if waypoint_menu {
         (&MENU_ITEMS_WAYPOINT, &MENU_ACTIONS_WAYPOINT)
     } else {
         (&MENU_ITEMS, &MENU_ACTIONS)
@@ -4211,6 +4217,9 @@ fn run_menu(host: &dyn ClientHost, action: u8) {
         return;
     }
     match action {
+        13=>{if world_ready(host){let pos=[menu.world[0] as f64+0.5,menu.world[1] as f64,menu.world[2] as f64+0.5];
+            if let Some(name)=waypoints::add_temporary(host,pos,&menu.dim){say(&format!("已建立 {name}（不写入存档）"));}else{say("无法建立临时标点");}}},
+        14=>{if let Some(name)=menu.waypoint{if waypoints::make_permanent(host,&name).is_some(){say("已保存为永久标点");}else{say("保存失败，保留临时标点");}}},
         12=>{if let Some(name)=menu.waypoint{toggle_point(host,&name);}},
         9=>{let mut st=lock(&STATE);st.chunk_selection=None;st.drag=None;st.chunk_armed=true;}
         8=>{if let Some(name)=menu.waypoint{center_waypoint(&name);say("已定位标点（未传送）");}},
@@ -4989,6 +4998,12 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 event.cancelled = true;
                 return Flow::Cancel;
             }
+            "key.keyboard.equal" | "key.keyboard.keypad.add" if !gui_hidden()&&(event.key=="key.keyboard.keypad.add"||(event.modifiers & 1 != 0))=>{
+                let point=event.screen.mouse;let blocked=point[1]<34.||st.menu.is_some()||st.info.is_some()||st.chunk_armed||st.chunk_selection.is_some()||st.drag.is_some()||(st.list_open&&hit(panel_rect(screen),point))||(0..19).any(|i|hit(tool_rect(i),point));
+                drop(st);
+                if !blocked&&hit(map_rect(screen),point){open_menu(host,point);run_menu(host,13);}
+                event.cancelled=true;return Flow::Cancel;
+            }
             "key.keyboard.equal" | "key.keyboard.keypad.add" => {
                 zoom_current(&mut st, screen, None, 0.8);
             }
@@ -5266,7 +5281,7 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
 }
 
 #[test]fn waypoint_search_supports_names_dimensions_and_positions(){
- let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4,disabled:false};
+ let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4,disabled:false,temporary:false};
  for q in ["","home","HOME","主基地","主世界","overworld","-35","64 120"]{assert!(waypoint_matches(&p,q),"{q}");}
  assert!(!waypoint_matches(&p,"不存在的标点"));
  let mut p=p;p.name="Home Base".into();assert!(waypoint_matches(&p,"hb"));

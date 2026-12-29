@@ -31,6 +31,8 @@ pub(crate) struct Waypoint {
     pub(crate) icon: u8,
     /// Disabled points remain in the archive and editor, but are never drawn.
     pub(crate) disabled: bool,
+    /// Session-only points are never serialized.
+    pub(crate) temporary: bool,
 }
 
 pub(crate) const ICON_NAMES: [&str; 8] = ["首字母", "星标", "爱心", "旗帜", "家", "骷髅", "菱形", "十字"];
@@ -83,6 +85,7 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
             dim,
             icon,
             disabled,
+            temporary: false,
         });
     }
     Some(out)
@@ -90,7 +93,7 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
 
 fn render_points(list: &[Waypoint]) -> String {
     let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)|禁用(0/1)\n");
-    for point in list.iter() {
+    for point in list.iter().filter(|p| !p.temporary) {
         text.push_str(&format!(
             "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}|{}\n",
             point.name.replace('|', "_"),
@@ -159,7 +162,9 @@ pub(crate) fn active_for(host:&dyn ClientHost)->bool{
 // reported as saved. ConfigFiles::write is guaranteed atomic by the engine.
 fn transact<T>(files:&dyn ConfigFiles,key:&str,list:&mut Vec<Waypoint>,change:impl FnOnce(&mut Vec<Waypoint>)->Option<T>)->Option<T>{
     let path=scoped_path(key)?;let mut staged=list.clone();let result=change(&mut staged)?;
-    files.write(&path,render_points(&staged).as_bytes()).ok()?;*list=staged;Some(result)
+    let old=render_points(list);let new=render_points(&staged);
+    if old!=new {files.write(&path,new.as_bytes()).ok()?;}
+    *list=staged;Some(result)
 }
 fn edit<T>(host:&dyn ClientHost,change:impl FnOnce(&mut Vec<Waypoint>)->Option<T>)->Option<T>{
     if !ensure(host){return None}let key=crate::map::compute_world_key(host);
@@ -197,7 +202,7 @@ pub(crate) fn enabled_in_dim(dim: &str) -> Vec<Waypoint> {
 /// 0.13.0：这个位置附近是否已经有自动死亡点（避免重复创建）。
 pub(crate) fn has_death_near(dim: &str, x: f64, z: f64) -> bool {
     lock(&LIST).iter().any(|point| {
-        point.dim == dim
+        !point.temporary && point.dim == dim
             && point.name.starts_with("死亡点")
             && (point.pos[0] - x).abs() < 8.0
             && (point.pos[2] - z).abs() < 8.0
@@ -205,6 +210,21 @@ pub(crate) fn has_death_near(dim: &str, x: f64, z: f64) -> bool {
 }
 
 /// 现在一共几个路点（给新路点起名、给默认色号）。
+pub(crate) fn clear_temporary(){lock(&LIST).retain(|p|!p.temporary);}
+
+fn push_temporary(list:&mut Vec<Waypoint>,pos:[f64;3],dim:&str)->Option<String>{
+    if !pos.iter().all(|p|p.is_finite())||dim.is_empty()||dim.contains(['|','\n','\r'])||list.iter().filter(|p|p.temporary).count()>=128{return None}
+    if let Some(p)=list.iter().find(|p|p.temporary&&p.pos==pos&&p.dim==dim){return Some(p.name.clone())}
+    let mut n=1;let mut name=format!("临时标点 {n}");while list.iter().any(|p|p.name==name){n+=1;name=format!("临时标点 {n}");}
+    list.push(Waypoint{name:name.clone(),pos,color:0xFF_AA_77_FF,dim:dim.into(),icon:7,disabled:false,temporary:true});Some(name)
+}
+pub(crate) fn add_temporary(host:&dyn ClientHost,pos:[f64;3],dim:&str)->Option<String>{
+    if !ensure(host)||!active_for(host){return None}push_temporary(&mut lock(&LIST),pos,dim)
+}
+pub(crate) fn make_permanent(host:&dyn ClientHost,name:&str)->Option<()>{
+    edit(host,|list|{let p=list.iter_mut().find(|p|p.name==name&&p.temporary)?;p.temporary=false;Some(())})
+}
+
 pub(crate) fn count() -> usize {
     lock(&LIST).len()
 }
@@ -240,7 +260,7 @@ pub(crate) fn add_named_icon(
         let base=if clean.trim().is_empty(){format!("标点 {}",list.len()+1)}else{clean.trim().to_owned()};
         let mut name=base.clone();let mut suffix=2;
         while list.iter().any(|p|p.name==name){name=format!("{base} {suffix}");suffix+=1;}
-        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8,disabled:false});Some(name)
+        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8,disabled:false,temporary:false});Some(name)
     })
 }
 
@@ -314,7 +334,7 @@ mod tests {
   fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
   fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("must not delete unscoped archive")}
  }
- fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4,disabled:false}}
+ fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4,disabled:false,temporary:false}}
  #[test]fn legacy_and_precise_waypoints_keep_coordinate_precision(){
   let old=parse_points("Home|-32.50|64.00|127.25|FFFFAA00|minecraft:overworld|4").unwrap();
   assert_eq!(old[0].pos,[-32.5,64.,127.25]);let mut p=point("Precise");p.pos=[-123.456789,64.0625,0.123456];p.dim="custom:dimension".into();
@@ -329,6 +349,19 @@ mod tests {
   f.fail.set(false);assert!(transact(&f,key,&mut list,|l|{l[0].disabled=true;Some(())}).is_some());
   let saved=read_points(&f,key).unwrap();assert!(saved[0].disabled);assert!(!saved[1].disabled);assert_eq!(saved[0].name,"Home");assert!(!point_visible(&saved[0],"minecraft:overworld"));assert!(point_visible(&saved[1],"minecraft:overworld"));assert!(!point_visible(&saved[1],"minecraft:the_nether"));
   assert!(parse_points("Home|0|64|0|FFFFAA00|minecraft:overworld|4|bad").is_none());
+ }
+ #[test]fn temporary_points_never_write_and_promotion_requires_success(){
+  let f=Files::default();let key="sp_A_1234";let path=scoped_path(key).unwrap();let mut list=vec![point("Permanent")];
+  f.write(&path,render_points(&list).as_bytes()).unwrap();let prior=f.read(&path).unwrap();
+  let name=push_temporary(&mut list,[1.,2.,3.],"minecraft:overworld").unwrap();
+  assert_eq!(push_temporary(&mut list,[1.,2.,3.],"minecraft:overworld").unwrap(),name);
+  assert_eq!(list.len(),2);assert!(point_visible(&list[1],"minecraft:overworld"));assert!(!point_visible(&list[1],"minecraft:the_nether"));
+  assert_eq!(render_points(&list).as_bytes(),prior);f.fail.set(true);
+  assert!(transact(&f,key,&mut list,|l|{l[1].disabled=true;Some(())}).is_some());
+  assert!(transact(&f,key,&mut list,|l|{l[1].temporary=false;Some(())}).is_none());assert!(list[1].temporary);
+  assert_eq!(f.read(&path).unwrap(),prior);
+  f.fail.set(false);assert!(transact(&f,key,&mut list,|l|{l[1].temporary=false;Some(())}).is_some());
+  let saved=read_points(&f,key).unwrap();assert_eq!(saved.len(),2);assert!(!saved[1].temporary);
  }
  #[test]fn failed_waypoint_write_rolls_back_memory_and_disk(){
   let f=Files::default();let key="sp_A_1234";let other="sp_B_5678";let mut list=vec![point("Home")];
