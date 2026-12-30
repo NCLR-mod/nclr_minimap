@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.16"
-description = "0.27.16：修复世界地图纹理未上传时全黑，完整区块立即软件回退，GPU缓存继续加速。"
+version = "0.27.17"
+description = "0.27.17：恢复0.27.14实机可用的地图绘制和屏幕内分批恢复、采集。限制4区块，兼容已有存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "6b3f4b6fecb5f14dc7f4f69e53b4aa8595c56836f12cc32e0b666ff87bc925e8ecf33287eb3a10e7c9fd008646b1cb5e75a2b66347772d3023822c20beda39df"
+sha512 = "48a850556d907c1d9fd38cf6cb8a823fc9de23ab013e3578a95029c0d9221848e7e1fb42a1701ce7274aa5bd5c105c67c17dcb9dd09fe5403e9943ba06469de9"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

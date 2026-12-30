@@ -52,7 +52,6 @@ impl Hooks for MinimapMod {
         footsteps::tick(host);
         map::poll_close(host);
         waypoints::ensure(host);
-        map::texture_tick(host);
         if !host.playing() {
             return;
         }
