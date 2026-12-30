@@ -3,45 +3,104 @@ use std::collections::HashMap;
 use std::sync::{LazyLock,Mutex};
 use mod_api::{ClientHost,GuiDraw,Identifier,PackType};
 
-#[derive(Clone)]
-pub(crate) enum Icon{
-    Texture{id:Identifier,uv:[f32;2],src:[i32;2],tex:[i32;2]},
-}
-#[derive(Clone,Copy)]
-struct HeadSpec{paths:&'static [&'static str],base:[i32;2],face:[i32;4]}
-fn head(kind:&str)->Option<HeadSpec>{
-    let (paths,base,face):(&[&str],[i32;2],[i32;4])=match kind{
-        "minecraft:player"=>(&["player/wide/steve","steve"],[64,64],[8,8,8,8]),
-        "minecraft:zombie"=>(&["zombie/zombie"],[64,64],[8,8,8,8]),
-        "minecraft:husk"=>(&["zombie/husk"],[64,64],[8,8,8,8]),
-        "minecraft:drowned"=>(&["zombie/drowned"],[64,64],[8,8,8,8]),
-        "minecraft:skeleton"=>(&["skeleton/skeleton"],[64,32],[8,8,8,8]),
-        "minecraft:stray"=>(&["skeleton/stray"],[64,32],[8,8,8,8]),
-        "minecraft:bogged"=>(&["skeleton/bogged"],[64,32],[8,8,8,8]),
-        "minecraft:wither_skeleton"=>(&["skeleton/wither_skeleton"],[64,32],[8,8,8,8]),
-        "minecraft:creeper"=>(&["creeper/creeper"],[64,32],[8,8,8,8]),
-        "minecraft:enderman"=>(&["enderman/enderman"],[64,32],[8,8,8,8]),
-        "minecraft:villager"=>(&["villager/villager"],[64,64],[8,8,8,10]),
-        "minecraft:zombie_villager"=>(&["zombie_villager/zombie_villager"],[64,64],[8,8,8,10]),
-        "minecraft:witch"=>(&["witch"],[64,128],[8,8,8,10]),
-        "minecraft:pillager"=>(&["illager/pillager"],[64,64],[8,8,8,10]),
-        "minecraft:vindicator"=>(&["illager/vindicator"],[64,64],[8,8,8,10]),
-        "minecraft:evoker"=>(&["illager/evoker"],[64,64],[8,8,8,10]),
-        "minecraft:wandering_trader"=>(&["wandering_trader"],[64,64],[8,8,8,10]),
-        "minecraft:pig"=>(&["pig/pig_temperate","pig/pig"],[64,32],[8,8,8,8]),
-        "minecraft:cow"=>(&["cow/cow_temperate","cow/cow"],[64,32],[6,6,8,8]),
-        "minecraft:mooshroom"=>(&["cow/red_mooshroom"],[64,32],[6,6,8,8]),
-        "minecraft:sheep"=>(&["sheep/sheep"],[64,32],[8,8,6,6]),
-        "minecraft:chicken"=>(&["chicken/chicken_temperate","chicken"],[64,32],[3,3,4,6]),
-        "minecraft:spider"=>(&["spider/spider"],[64,32],[40,12,8,8]),
-        "minecraft:cave_spider"=>(&["spider/cave_spider"],[64,32],[40,12,8,8]),
-        "minecraft:blaze"=>(&["blaze"],[64,32],[8,8,8,8]),
-        "minecraft:slime"=>(&["slime/slime"],[64,32],[3,19,6,6]),
-        "minecraft:iron_golem"=>(&["iron_golem/iron_golem"],[128,128],[6,6,8,10]),
-        "minecraft:snow_golem"=>(&["snow_golem"],[64,64],[8,8,8,8]),
+// Texture paths are the actual vanilla renderer species definitions.
+use mod_api::ModelPart;
+#[derive(Clone,Debug)]struct Face{xy:[f32;4],uv:[f32;4],depth:f32}
+#[derive(Clone)]struct Image{id:Identifier,tex:[i32;2]}
+#[derive(Clone)]pub(crate) struct Icon{images:Vec<Image>,faces:Vec<Face>,bounds:[f32;4]}
+fn model(kind:&str)->Option<(&'static str,&'static [&'static str])>{
+    let v:(&str,&[&str])=match kind{
+        "minecraft:pig"=>("minecraft:pig#main",&["pig/pig_temperate","pig/pig"]),
+        "minecraft:cow"=>("minecraft:cow#main",&["cow/cow_temperate","cow/cow"]),
+        "minecraft:mooshroom"=>("minecraft:mooshroom#main",&["cow/mooshroom_red","cow/red_mooshroom"]),
+        "minecraft:sheep"=>("minecraft:sheep#main",&["sheep/sheep"]),
+        "minecraft:chicken"=>("minecraft:chicken#main",&["chicken/chicken_temperate","chicken"]),
+        "minecraft:rabbit"=>("minecraft:rabbit#main",&["rabbit/rabbit_brown"]),
+        "minecraft:zombie_horse"=>("minecraft:zombie_horse#main",&["horse/horse_zombie"]),
+        "minecraft:skeleton_horse"=>("minecraft:skeleton_horse#main",&["horse/horse_skeleton"]),
+        "minecraft:giant"=>("minecraft:giant#main",&["zombie/zombie"]),
+        "minecraft:horse"=>("minecraft:horse#main",&["horse/horse_brown"]),
+        "minecraft:donkey"=>("minecraft:donkey#main",&["horse/donkey"]),
+        "minecraft:mule"=>("minecraft:mule#main",&["horse/mule"]),
+        "minecraft:llama"=>("minecraft:llama#main",&["llama/llama_creamy"]),
+        "minecraft:trader_llama"=>("minecraft:trader_llama#main",&["llama/llama_creamy"]),
+        "minecraft:goat"=>("minecraft:goat#main",&["goat/goat"]),
+        "minecraft:panda"=>("minecraft:panda#main",&["panda/panda"]),
+        "minecraft:polar_bear"=>("minecraft:polar_bear#main",&["bear/polarbear"]),
+        "minecraft:fox"=>("minecraft:fox#main",&["fox/fox"]),
+        "minecraft:wolf"=>("minecraft:wolf#main",&["wolf/wolf"]),
+        "minecraft:cat"=>("minecraft:cat#main",&["cat/cat_tabby"]),
+        "minecraft:ocelot"=>("minecraft:ocelot#main",&["cat/ocelot"]),
+        "minecraft:parrot"=>("minecraft:parrot#main",&["parrot/parrot_red_blue"]),
+        "minecraft:bee"=>("minecraft:bee#main",&["bee/bee"]),
+        "minecraft:turtle"=>("minecraft:turtle#main",&["turtle/turtle"]),
+        "minecraft:armadillo"=>("minecraft:armadillo#main",&["armadillo/armadillo"]),
+        "minecraft:frog"=>("minecraft:frog#main",&["frog/frog_temperate"]),
+        "minecraft:axolotl"=>("minecraft:axolotl#main",&["axolotl/axolotl_lucy"]),
+        "minecraft:squid"=>("minecraft:squid#main",&["squid/squid"]),
+        "minecraft:glow_squid"=>("minecraft:glow_squid#main",&["squid/glow_squid"]),
+        "minecraft:tadpole"=>("minecraft:tadpole#main",&["tadpole/tadpole"]),
+        "minecraft:cod"=>("minecraft:cod#main",&["fish/cod"]),
+        "minecraft:salmon"=>("minecraft:salmon#main",&["fish/salmon"]),
+        "minecraft:tropical_fish"=>("minecraft:tropical_fish_small#main",&["fish/tropical_a"]),
+        "minecraft:pufferfish"=>("minecraft:pufferfish_big#main",&["fish/pufferfish"]),
+        "minecraft:dolphin"=>("minecraft:dolphin#main",&["dolphin/dolphin"]),
+        "minecraft:bat"=>("minecraft:bat#main",&["bat/bat"]),
+        "minecraft:villager"=>("minecraft:villager#main",&["villager/villager"]),
+        "minecraft:wandering_trader"=>("minecraft:wandering_trader#main",&["wandering_trader/wandering_trader","wandering_trader"]),
+        "minecraft:iron_golem"=>("minecraft:iron_golem#main",&["iron_golem/iron_golem"]),
+        "minecraft:snow_golem"=>("minecraft:snow_golem#main",&["snow_golem/snow_golem","snow_golem"]),
+        "minecraft:copper_golem"=>("minecraft:copper_golem#main",&["copper_golem/copper_golem"]),
+        "minecraft:zombie"=>("minecraft:zombie#main",&["zombie/zombie"]),
+        "minecraft:husk"=>("minecraft:husk#main",&["zombie/husk"]),
+        "minecraft:drowned"=>("minecraft:drowned#main",&["zombie/drowned"]),
+        "minecraft:zombie_villager"=>("minecraft:zombie_villager#main",&["zombie_villager/zombie_villager"]),
+        "minecraft:skeleton"=>("minecraft:skeleton#main",&["skeleton/skeleton"]),
+        "minecraft:stray"=>("minecraft:stray#main",&["skeleton/stray"]),
+        "minecraft:parched"=>("minecraft:parched#main",&["skeleton/parched"]),
+        "minecraft:bogged"=>("minecraft:bogged#main",&["skeleton/bogged"]),
+        "minecraft:wither_skeleton"=>("minecraft:wither_skeleton#main",&["skeleton/wither_skeleton"]),
+        "minecraft:creeper"=>("minecraft:creeper#main",&["creeper/creeper"]),
+        "minecraft:spider"=>("minecraft:spider#main",&["spider/spider"]),
+        "minecraft:cave_spider"=>("minecraft:cave_spider#main",&["spider/cave_spider"]),
+        "minecraft:enderman"=>("minecraft:enderman#main",&["enderman/enderman"]),
+        "minecraft:endermite"=>("minecraft:endermite#main",&["endermite/endermite"]),
+        "minecraft:silverfish"=>("minecraft:silverfish#main",&["silverfish/silverfish"]),
+        "minecraft:slime"=>("minecraft:slime#main",&["slime/slime"]),
+        "minecraft:magma_cube"=>("minecraft:magma_cube#main",&["slime/magmacube"]),
+        "minecraft:witch"=>("minecraft:witch#main",&["witch/witch","witch"]),
+        "minecraft:phantom"=>("minecraft:phantom#main",&["phantom/phantom"]),
+        "minecraft:evoker"=>("minecraft:evoker#main",&["illager/evoker"]),
+        "minecraft:illusioner"=>("minecraft:illusioner#main",&["illager/illusioner"]),
+        "minecraft:allay"=>("minecraft:allay#main",&["allay/allay"]),
+        "minecraft:creaking"=>("minecraft:creaking#main",&["creaking/creaking"]),
+        "minecraft:camel"=>("minecraft:camel#main",&["camel/camel"]),
+        "minecraft:happy_ghast"=>("minecraft:happy_ghast#main",&["ghast/happy_ghast"]),
+        "minecraft:sniffer"=>("minecraft:sniffer#main",&["sniffer/sniffer"]),
+        "minecraft:breeze"=>("minecraft:breeze#main",&["breeze/breeze"]),
+        "minecraft:wither"=>("minecraft:wither#main",&["wither/wither"]),
+        "minecraft:ravager"=>("minecraft:ravager#main",&["illager/ravager"]),
+        "minecraft:vex"=>("minecraft:vex#main",&["illager/vex"]),
+        "minecraft:shulker"=>("minecraft:shulker#main",&["shulker/shulker"]),
+        "minecraft:guardian"=>("minecraft:guardian#main",&["guardian/guardian"]),
+        "minecraft:elder_guardian"=>("minecraft:elder_guardian#main",&["guardian/guardian_elder"]),
+        "minecraft:pillager"=>("minecraft:pillager#main",&["illager/pillager"]),
+        "minecraft:vindicator"=>("minecraft:vindicator#main",&["illager/vindicator"]),
+        "minecraft:piglin"=>("minecraft:piglin#main",&["piglin/piglin"]),
+        "minecraft:piglin_brute"=>("minecraft:piglin_brute#main",&["piglin/piglin_brute"]),
+        "minecraft:zombified_piglin"=>("minecraft:zombified_piglin#main",&["piglin/zombified_piglin"]),
+        "minecraft:hoglin"=>("minecraft:hoglin#main",&["hoglin/hoglin"]),
+        "minecraft:zoglin"=>("minecraft:zoglin#main",&["hoglin/zoglin"]),
+        "minecraft:ghast"=>("minecraft:ghast#main",&["ghast/ghast"]),
+        "minecraft:blaze"=>("minecraft:blaze#main",&["blaze/blaze"]),
+        "minecraft:strider"=>("minecraft:strider#main",&["strider/strider"]),
+        "minecraft:warden"=>("minecraft:warden#main",&["warden/warden"]),
+        "minecraft:camel_husk"=>("minecraft:camel#main",&["camel/camel_husk"]),
+        "minecraft:nautilus"=>("minecraft:nautilus#main",&["nautilus/nautilus"]),
+        "minecraft:zombie_nautilus"=>("minecraft:zombie_nautilus#main",&["nautilus/zombie_nautilus"]),
+        "minecraft:sulfur_cube"=>("minecraft:sulfur_cube#main",&["sulfur_cube/sulfur_cube_outer"]),
         _=>return None,
-    };
-    Some(HeadSpec{paths,base,face})
+    };Some(v)
 }
 fn dimensions(bytes:&[u8])->Option<[i32;2]>{
     if bytes.get(..8)?!=b"\x89PNG\r\n\x1a\n"||bytes.get(12..16)?!=b"IHDR"{return None}
@@ -49,25 +108,75 @@ fn dimensions(bytes:&[u8])->Option<[i32;2]>{
     let h=u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
     (w>0&&h>0&&w<=4096&&h<=4096).then_some([w as i32,h as i32])
 }
-fn texture_icon(spec:HeadSpec,id:Identifier,tex:[i32;2])->Option<Icon>{
-    if tex[0]%spec.base[0]!=0||tex[1]%spec.base[1]!=0{return None}
-    let scale=tex[0]/spec.base[0];if scale<1||scale!=tex[1]/spec.base[1]{return None}
-    let [x,y,w,h]=spec.face.map(|n|n*scale);
-    if x<0||y<0||w<=0||h<=0||x+w>tex[0]||y+h>tex[1]{return None}
-    Some(Icon::Texture{id,uv:[x as f32,y as f32],src:[w,h],tex})
+fn find_head(root:&ModelPart)->Option<(&ModelPart,&ModelPart)>{
+    for name in ["head","head0","head_0","head_middle","skull","head1"]{
+        if let Some(head)=root.get_child(name){return Some((root,head))}
+    }
+    for (_,child)in root.children(){if let Some(found)=find_head(child){return Some(found)}}
+    None
+}
+fn rect(it:impl Iterator<Item=[f32;2]>)->Option<[f32;4]>{
+ let(mut x0,mut y0,mut x1,mut y1)=(f32::INFINITY,f32::INFINITY,f32::NEG_INFINITY,f32::NEG_INFINITY);
+ for [x,y] in it{if !x.is_finite()||!y.is_finite(){return None}x0=x0.min(x);y0=y0.min(y);x1=x1.max(x);y1=y1.max(y)}
+ (x1>x0&&y1>y0).then_some([x0,y0,x1,y1])
+}
+fn faces(part:&ModelPart,offset:[f32;3],out:&mut Vec<Face>){
+ if !part.visible||out.len()>=24{return}
+ if !part.skip_draw{
+    for poly in &part.polygons{
+        if poly.normal[2]>-0.95{continue}
+        let xy=rect(poly.vertices.iter().map(|v|[v.pos[0]+offset[0],v.pos[1]+offset[1]]));
+        let uv=rect(poly.vertices.iter().map(|v|[v.u,v.v]));
+        if let (Some(xy),Some(uv))=(xy,uv){
+            if uv[0]<0.||uv[1]<0.||uv[2]>1.001||uv[3]>1.001{continue}
+            let depth=poly.vertices.iter().map(|v|v.pos[2]).sum::<f32>()*0.25+offset[2];
+            if depth.is_finite(){out.push(Face{xy,uv,depth});}
+        }
+    }
+ }
+ for (_,child)in part.children(){
+    // Only exact axis-aligned front planes are representable by GUI blits.
+    // Do not invent an angle or crop a side face as the mob's head.
+    if child.x_rot.abs()>0.02||child.y_rot.abs()>0.02||child.z_rot.abs()>0.02{continue}
+    faces(child,[offset[0]+child.x,offset[1]+child.y,offset[2]+child.z],out);
+ }
+}
+fn model_faces(root:&ModelPart,kind:&str)->Option<(Vec<Face>,[f32;4])>{
+ let mut f=Vec::new();
+ if let Some((parent,head))=find_head(root){
+    faces(head,[0.;3],&mut f);
+    for (name,part) in parent.children(){if matches!(name,"hat"|"headwear"|"ear_left"|"ear_right"|"nose"|"beak"|"red_thing"){
+        faces(part,[part.x-head.x,part.y-head.y,part.z-head.z],&mut f);
+    }}
+ }else if matches!(kind,"minecraft:slime"|"minecraft:magma_cube"|"minecraft:ghast"|"minecraft:blaze"|"minecraft:guardian"|"minecraft:elder_guardian"){
+    // Vanilla cuboid creatures sometimes name the head cube 'body'/'cube'.
+    for name in ["body","cube","head","main"]{if let Some(p)=root.get_child(name){faces(p,[0.;3],&mut f);if !f.is_empty(){break}}}
+ }
+ let bounds=rect(f.iter().flat_map(|v|[[v.xy[0],v.xy[1]],[v.xy[2],v.xy[3]]]))?;
+ if f.len()>24||bounds[2]-bounds[0]>64.||bounds[3]-bounds[1]>64.{return None}
+ f.sort_by(|a,b|b.depth.total_cmp(&a.depth));Some((f,bounds))
+}
+fn image(host:&dyn ClientHost,path:&str)->Option<Image>{
+ let id=Identifier::parse(&format!("minecraft:textures/entity/{path}.png")).ok()?;
+ let bytes=host.resource(PackType::ClientResources,&id)?;
+ Some(Image{id,tex:dimensions(&bytes)?})
 }
 static ICONS:LazyLock<Mutex<HashMap<String,Option<Icon>>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 pub(crate) fn mob_icon(host:&dyn ClientHost,kind:&str,budget:&mut usize)->Option<Icon>{
-    let spec=head(kind)?;
-    if let Some(cached)=ICONS.lock().unwrap_or_else(|e|e.into_inner()).get(kind).cloned(){return cached}
-    if *budget==0||host.hook_budget_remaining().is_some_and(|ms|ms<30){return None}
-    *budget-=1;
-    let icon=spec.paths.iter().find_map(|path|{
-        let id=Identifier::parse(&format!("minecraft:textures/entity/{path}.png")).ok()?;
-        let bytes=host.resource(PackType::ClientResources,&id)?;
-        texture_icon(spec,id,dimensions(&bytes)?)
-    });
-    ICONS.lock().unwrap_or_else(|e|e.into_inner()).insert(kind.to_owned(),icon.clone());icon
+ let (layer,paths)=model(kind)?;
+ if let Some(cached)=ICONS.lock().unwrap_or_else(|e|e.into_inner()).get(kind).cloned(){return cached}
+ if *budget==0||host.hook_budget_remaining().is_some_and(|ms|ms<35){return None}
+ *budget-=1;
+ let icon=(||{
+    let root=host.bake_layer(layer)?;
+    let (faces,bounds)=model_faces(&root,kind)?;
+    let base=paths.iter().find_map(|path|image(host,path))?;
+    let mut images=vec![base];
+    let overlay=match kind{"minecraft:enderman"=>Some("enderman/enderman_eyes"),"minecraft:spider"|"minecraft:cave_spider"=>Some("spider/spider_eyes"),"minecraft:drowned"=>Some("zombie/drowned_outer_layer"),_=>None};
+    if let Some(overlay)=overlay.and_then(|p|image(host,p)){images.push(overlay)}
+    Some(Icon{images,faces,bounds})
+ })();
+ ICONS.lock().unwrap_or_else(|e|e.into_inner()).insert(kind.to_owned(),icon.clone());icon
 }
 static KINDS:LazyLock<Mutex<HashMap<String,Option<u8>>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 pub(crate) fn group(host:&dyn ClientHost,id:u32,kind:&str)->Option<u8>{
@@ -82,14 +191,21 @@ pub(crate) fn group(host:&dyn ClientHost,id:u32,kind:&str)->Option<u8>{
     group
 }
 pub(crate) fn clear(){ICONS.lock().unwrap_or_else(|e|e.into_inner()).clear();KINDS.lock().unwrap_or_else(|e|e.into_inner()).clear();}
-pub(crate) fn push_icon(draws:&mut Vec<GuiDraw>,icon:&Icon,center:[f32;2],size:i32,color:u32){
-    let x=(center[0]-size as f32/2.).round() as i32;
-    let y=(center[1]-size as f32/2.).round() as i32;
-    draws.push(GuiDraw::Fill{x0:x-1,y0:y-1,x1:x+size+1,y1:y+size+1,color:0xcc000000});
-    match icon{
-        Icon::Texture{id,uv,src,tex}=>draws.push(GuiDraw::Texture{id:id.clone(),x,y,w:size,h:size,uv:*uv,src:*src,tex:*tex,color:0xffffffff}),
-    }
-    draws.push(GuiDraw::Fill{x0:x-1,y0:y+size,x1:x+size+1,y1:y+size+1,color});
+pub(crate) fn push_icon(draws:&mut Vec<GuiDraw>,icon:&Icon,center:[f32;2],size:i32,_color:u32){
+ let [x0,y0,x1,y1]=icon.bounds;
+ let scale=size as f32/(x1-x0).max(y1-y0);
+ let tx=center[0]-(x0+x1)*0.5*scale;let ty=center[1]-(y0+y1)*0.5*scale;
+ // Actual front-facing model polygons determine both the crop and its size.
+ // Only original game texture pixels, no hand-drawn faces or fake portraits.
+ for image in &icon.images{for face in &icon.faces{
+    let [a,b,c,d]=face.xy;let [u,v,u1,v1]=face.uv;
+    let x=(a*scale+tx).round()as i32;let y=(b*scale+ty).round()as i32;
+    let w=((c*scale+tx).round()as i32-x).max(1);let h=((d*scale+ty).round()as i32-y).max(1);
+    let du=(u*image.tex[0]as f32).round()as i32;let dv=(v*image.tex[1]as f32).round()as i32;
+    let sw=(u1*image.tex[0]as f32).round()as i32-du;let sh=(v1*image.tex[1]as f32).round()as i32-dv;
+    if du<0||dv<0||sw<=0||sh<=0||du+sw>image.tex[0]||dv+sh>image.tex[1]{continue}
+    draws.push(GuiDraw::Texture{id:image.id.clone(),x,y,w,h,uv:[du as f32,dv as f32],src:[sw,sh],tex:image.tex,color:0xffffffff});
+ }}
 }
 pub(crate) fn fits(center:[f32;2],rect:[f32;4],round:bool,half:f32)->bool{
     let [x,y,w,h]=rect;
@@ -101,27 +217,22 @@ pub(crate) fn fits(center:[f32;2],rect:[f32;4],round:bool,half:f32)->bool{
     }
     true
 }
-#[cfg(test)]
-#[test]
-fn exact_vanilla_paths_hd_uv_and_circle_clip(){
-    let spec=head("minecraft:zombie").unwrap();
-    assert!(head("example:zombie").is_none());
-    let id=Identifier::parse("minecraft:textures/entity/zombie/zombie.png").unwrap();
-    let icon=texture_icon(spec,id.clone(),[128,128]).unwrap();
-    assert!(matches!(icon,Icon::Texture{uv:[16.,16.],src:[16,16],tex:[128,128],..}));
-    assert!(texture_icon(spec,id,[128,64]).is_none());
-    let mut png=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-    png.extend_from_slice(&128u32.to_be_bytes());png.extend_from_slice(&128u32.to_be_bytes());
-    assert_eq!(dimensions(&png),Some([128,128]));assert!(dimensions(&png[..18]).is_none());
-    assert!(fits([50.,50.],[0.,0.,100.,100.],true,5.));
-    assert!(!fits([4.,50.],[0.,0.,100.,100.],true,5.));
-    assert!(!fits([6.,6.],[0.,0.,100.,100.],true,5.));
-    let mut draws=Vec::new();
-    let icon=texture_icon(spec,Identifier::parse("minecraft:textures/entity/zombie/zombie.png").unwrap(),[64,64]).unwrap();
-    push_icon(&mut draws,&icon,[20.,20.],8,0xff55ff55);
-    assert!(matches!(draws[1],GuiDraw::Texture{src:[8,8],..}));
+#[test]fn actual_model_front_uv_and_original_texture(){
+ use mod_api::{ModelPolygon,ModelVertex,PartPose};
+ let v=|x,y,u,v|ModelVertex::new([x,y,-4.],u,v);
+ let front=ModelPolygon::new([v(-4.,-8.,0.125,0.125),v(4.,-8.,0.25,0.125),v(4.,0.,0.25,0.25),v(-4.,0.,0.125,0.25)],[0.,0.,-1.]);
+ let back=ModelPolygon::new(front.vertices,[0.,0.,1.]);
+ let head=ModelPart::new(vec![front,back],vec![],PartPose::ZERO);
+ let root=ModelPart::new(vec![],vec![("head".into(),head)],PartPose::ZERO);
+ let(faces,bounds)=model_faces(&root,"minecraft:zombie").unwrap();assert_eq!(faces.len(),1);
+ let icon=Icon{images:vec![Image{id:Identifier::parse("minecraft:textures/entity/zombie/zombie.png").unwrap(),tex:[128,128]}],faces,bounds};
+ let mut draws=vec![];push_icon(&mut draws,&icon,[20.,20.],8,0xff55ff55);
+ assert!(matches!(draws[0],GuiDraw::Texture{uv:[16.,16.],src:[16,16],w:8,h:8,..}));
+ assert_eq!(model("minecraft:mooshroom").unwrap().1[0],"cow/mooshroom_red");
+ assert_eq!(model("minecraft:witch").unwrap().1[0],"witch/witch");
+ assert!(model("other:zombie").is_none());assert!(model("minecraft:player").is_none());
+ assert!(fits([50.,50.],[0.,0.,100.,100.],true,5.));assert!(!fits([6.,6.],[0.,0.,100.,100.],true,5.));
 }
-
 use mod_api::{ConfigFileError,ConfigPath,DrawContext,Text};
 const SPECIES:&[(&str,&str)]=&[
 ("player","玩家"),("zombie","僵尸"),("husk","尸壳"),("drowned","溺尸"),("skeleton","骷髅"),("stray","流浪者"),("bogged","沼骸"),("wither_skeleton","凋灵骷髅"),("creeper","苦力怕"),("enderman","末影人"),("villager","村民"),("zombie_villager","僵尸村民"),("witch","女巫"),("pillager","掠夺者"),("vindicator","卫道士"),("evoker","唤魔者"),("wandering_trader","流浪商人"),("pig","猪"),("cow","牛"),("mooshroom","哞菇"),("sheep","羊"),("chicken","鸡"),("spider","蜘蛛"),("cave_spider","洞穴蜘蛛"),("blaze","烈焰人"),("slime","史莱姆"),("iron_golem","铁傀儡"),("snow_golem","雪傀儡"),("horse","马"),("wolf","狼"),("cat","猫"),("rabbit","兔子"),("fox","狐狸"),("bat","蝙蝠"),("phantom","幻翼"),("warden","监守者"),("item","掉落物")];

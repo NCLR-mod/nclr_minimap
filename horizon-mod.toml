@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.13"
-description = "0.27.13：拖图清晰、完整区块黑底、地表生物可筛选及白线足迹。"
+version = "0.27.14"
+description = "0.27.14：根据原版实体模型正面UV绘制真实生物头像，匹配原版纹理与眼睛覆盖层。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "8105a0e86252c8b00b2cd7d57addcd517a7c6f34d2ff3ec198d6a3004832c87a0420147caf0f0315e92246a43aeac28f691f0e6bc262beb6a01a30a267eeca74"
+sha512 = "ab1a439752a75380c8e2c900fa0340ddf833c14e62445b456f509aff850514a952d5473da8aac45cedf0c99741a468d7cf473cb9df0d7ff1d90f8889341cf531"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
