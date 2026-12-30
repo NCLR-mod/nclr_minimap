@@ -14,6 +14,7 @@ pub(crate) const SIZES: [f32; 6] = [64.0, 96.0, 128.0, 160.0, 192.0, 256.0];
 /// 一格像素盖几个方块：越小越近。
 /// 一格像素盖几个方块：0.6.7 起只留整数（半格采样会让缩略图抖）。
 pub(crate) const ZOOMS: [f32; 3] = [1.0, 2.0, 4.0];
+pub(crate) const FOOTSTEP_LENGTHS:[f64;4]=[32.,64.,128.,256.];
 
 /// 顺序要和 `hud::corner_of` 一致：右上 / 左上 / 左下 / 右下。
 pub(crate) const CORNERS: [&str; 4] = ["右上角", "左上角", "左下角", "右下角"];
@@ -56,6 +57,7 @@ pub(crate) struct Cfg {
     pub(crate) beam: bool,
     /// 原版足迹：只显示近期真实移动，关闭立即清空。
     pub(crate) footsteps:bool,
+    pub(crate) footstep_length:usize,
     /// World map archival recording policies, separate from live minimap.
     pub(crate) show_disabled_points:bool,
     pub(crate) record_new:bool,
@@ -82,6 +84,7 @@ static CFG: Mutex<Cfg> = Mutex::new(Cfg {
     perf: false,
     beam: true,
     footsteps:true,
+    footstep_length:2,
     show_disabled_points:true,
     record_new:true,
     record_existing:true,
@@ -128,6 +131,8 @@ pub(crate) fn ticks() -> u32 {
 pub(crate) fn size_of(cfg: Cfg) -> f32 {
     SIZES[cfg.size.min(SIZES.len() - 1)]
 }
+
+pub(crate) fn footstep_length(cfg:Cfg)->f64{FOOTSTEP_LENGTHS[cfg.footstep_length.min(FOOTSTEP_LENGTHS.len()-1)]}
 
 pub(crate) fn zoom_of(cfg: Cfg) -> f32 {
     ZOOMS[cfg.zoom.min(ZOOMS.len() - 1)]
@@ -240,7 +245,8 @@ pub(crate) fn register(r: &mut dyn Registrar) {
     let _=r.register_setting(SettingSpec::toggle("show_disabled_points","路点列表：显示已禁用标点",true).tooltip("只影响列表，不会在地图或世界光柱中重新显示禁用的标点。"));
     let _=r.register_setting(SettingSpec::toggle("record_new","世界地图：记录新区域",true).tooltip("关闭后，未记录的世界地图区域不再探索；已存地图仍可读取与缩放。仅影响世界地图记录，不关闭实时小地图。"));
     let _=r.register_setting(SettingSpec::toggle("record_existing","世界地图：刷新已记录区域",true).tooltip("关闭后，已记录的地图像素不会被主动更新。两个选项都关闭时只浏览已存地图，不删除任何存档。"));
-    let _=r.register_setting(SettingSpec::toggle("footsteps","地图足迹（最近移动）",true).tooltip("只显示当前档案中最近五分钟实际经过的位置，逐渐淡出。关闭立即清空，不上传、不保存轨迹。"));
+    let _=r.register_setting(SettingSpec::toggle("footsteps","地图足迹（最近移动）",true).tooltip("只保留最后一段实际移动路线，并且最多保留五分钟。关闭立即清空，不上传、不保存轨迹。"));
+    let _=r.register_setting(SettingSpec::choice("footstep_length","地图足迹长度",["32 格","64 格","128 格（默认）","256 格"].into_iter().map(str::to_owned),2).tooltip("按实际经过的路径距离截断旧白线，而不是按直线半径或地图缩放。"));
     let _ = r.register_setting(
         SettingSpec::toggle("beam", "标点的世界光柱", true).tooltip(
             "每个标点在世界上竖一根像信标那样的光柱（200 格高，越往上越淡），\
@@ -267,6 +273,7 @@ pub(crate) fn refresh(host: &mut dyn ClientHost) {
     c.perf = host.setting_bool("perf").unwrap_or(false);
     c.beam = host.setting_bool("beam").unwrap_or(true);
     c.footsteps=host.setting_bool("footsteps").unwrap_or(true);
+    c.footstep_length=host.setting_choice("footstep_length").unwrap_or(2).min(3)as usize;
     c.show_disabled_points=host.setting_bool("show_disabled_points").unwrap_or(true);
     c.record_new=host.setting_bool("record_new").unwrap_or(true);
     c.record_existing=host.setting_bool("record_existing").unwrap_or(true);

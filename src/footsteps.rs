@@ -13,6 +13,39 @@ const MIN_STEP2:f64=1.0;
 impl History{
  fn clear(&mut self){*self=Self::default();}
  fn prune(&mut self,now:u64){while self.points.front().is_some_and(|p|now.saturating_sub(p.at)>=LIFE_MS){self.points.pop_front();}}
+ /// Bound the length of the actual continuous route, not its radial
+ /// distance from the player or the number of samples. Trim inside the
+ /// oldest retained segment so zoom and diagonal travel cannot extend it.
+ fn trim_distance(&mut self,limit:f64){
+  if !limit.is_finite()||limit<=0.{self.points.clear();return}
+  let mut remaining=limit;
+  for n in (1..self.points.len()).rev(){
+   let a=&self.points[n-1];let b=&self.points[n];
+   if b.break_before||a.dim!=b.dim{
+    self.points.drain(..n);
+    if let Some(first)=self.points.front_mut(){first.break_before=true;}
+    return
+   }
+   let len=distance(a.pos,b.pos);
+   if len>remaining&&len>0.{
+    if remaining<=0.{
+     self.points.drain(..n);
+    }else{
+     let t=1.-remaining/len;
+     let mut first=a.clone();
+     first.pos=std::array::from_fn(|i|a.pos[i]+(b.pos[i]-a.pos[i])*t);
+     first.at=a.at.saturating_add((b.at.saturating_sub(a.at)as f64*t).round()as u64);
+     first.break_before=true;
+     self.points[n-1]=first;
+     self.points.drain(..n-1);
+    }
+    if let Some(first)=self.points.front_mut(){first.break_before=true;}
+    return
+   }
+   remaining=(remaining-len).max(0.);
+  }
+  if let Some(first)=self.points.front_mut(){first.break_before=true;}
+ }
  fn observe(&mut self,archive:&str,player:u128,dim:&str,pos:[f64;3],now:u64)->bool{
   if archive.is_empty()||dim.is_empty()||!pos.iter().all(|x|x.is_finite()&&x.abs()<=30_001_000.){self.paused=true;return false}
   if self.archive!=archive||self.player!=player||now<self.last_clock{self.clear();self.archive=archive.to_owned();self.player=player;}
@@ -29,6 +62,7 @@ impl History{
   true
  }
 }
+fn distance(a:[f64;3],b:[f64;3])->f64{(0..3).map(|i|(a[i]-b[i]).powi(2)).sum::<f64>().sqrt()}
 static HISTORY:LazyLock<Mutex<History>>=LazyLock::new(||Mutex::new(History::default()));
 fn lock()->std::sync::MutexGuard<'static,History>{HISTORY.lock().unwrap_or_else(|e|e.into_inner())}
 pub(crate) fn reset(){lock().clear();}
@@ -42,7 +76,9 @@ pub(crate) fn tick(host:&dyn ClientHost){
  let Some(level)=p.level(host)else{pause();return};
  let Some(dim)=level.dimension().id(host)else{pause();return};if dim!=crate::profiles::recording_dim(host){pause();return}
  let Some(pos)=p.entity().position(host)else{pause();return};
- let _=lock().observe(&archive,p.uuid(),&dim,pos,host.millis());
+ let limit=crate::cfg::footstep_length(crate::cfg::cfg());
+ let mut h=lock();let _=h.observe(&archive,p.uuid(),&dim,pos,host.millis());
+ h.trim_distance(limit);
 }
 fn matches_layer(mode:u8,y:i32,pos:[f64;3])->bool{
  // Surface is independent of altitude. Exact slices show nearby feet;
@@ -73,7 +109,9 @@ fn segments(history:&History,archive:&str,dim:&str,layer:(u8,i32),now:u64,rect:[
  }out.reverse();out
 }
 pub(crate) fn draw(draw:&mut dyn DrawContext,archive:&str,dim:&str,layer:(u8,i32),now:u64,rect:[f32;4],circle:Option<([f32;2],f32)>,project:impl Fn([f64;3])->[f32;2]){
- let segments=segments(&lock(),archive,dim,layer,now,rect,circle,project);if segments.is_empty(){return}
+ let limit=crate::cfg::footstep_length(crate::cfg::cfg());
+ let segments={let mut h=lock();h.prune(now);h.trim_distance(limit);segments(&h,archive,dim,layer,now,rect,circle,project)};
+ if segments.is_empty(){return}
  let mut triangles=Vec::with_capacity(segments.len()*2);
  for s in segments{let dx=s.b[0]-s.a[0];let dy=s.b[1]-s.a[1];let len=(dx*dx+dy*dy).sqrt();let n=[-dy/len*0.85,dx/len*0.85];
  let v=|p:[f32;2],sign:f32|GuiVertex{pos:[p[0]+sign*n[0],p[1]+sign*n[1]],argb:0xffffffff};
@@ -113,6 +151,18 @@ pub(crate) fn draw(draw:&mut dyn DrawContext,archive:&str,dim:&str,layer:(u8,i32
  h.observe("A",1,"nether",[12.,64.,10.],800);
  assert!(segments(&h,"A","nether",(0,0),900,[0.,0.,40.,40.],None,p).is_empty());
  h.paused=true;assert!(segments(&h,"A","over",(0,0),900,[0.,0.,40.,40.],None,p).is_empty());
+ }
+ #[test]fn travelled_distance_trims_at_exact_tail_even_after_turns(){
+  let mut h=History::default();
+  for (i,pos) in [[0.,64.,0.],[20.,64.,0.],[20.,64.,20.],[0.,64.,20.]].into_iter().enumerate(){h.observe("A",1,"d",pos,i as u64*10);}
+  h.trim_distance(35.);
+  assert_eq!(h.points.len(),3);assert_eq!(h.points.front().unwrap().pos,[20.,64.,5.]);
+  let total=(1..h.points.len()).map(|i|distance(h.points[i-1].pos,h.points[i].pos)).sum::<f64>();assert!((total-35.).abs()<1e-8);
+  // A new portal/teleport never leaves a disconnected old route.
+  h.observe("A",1,"d",[500.,64.,20.],40);h.trim_distance(128.);assert_eq!(h.points.len(),1);
+  h.observe("A",1,"d",[510.,64.,20.],50);h.trim_distance(5.);assert_eq!(h.points.front().unwrap().pos,[505.,64.,20.]);
+  h.observe("A",1,"nether",[4.,64.,4.],60);h.trim_distance(128.);assert_eq!(h.points.len(),1);
+  h.prune(60+LIFE_MS);assert!(h.points.is_empty());
  }
  #[test]fn bounded_segments(){let mut h=History::default();for i in 0..MAX_POINTS{h.observe("A",1,"d",[i as f64*2.,64.,10.],i as u64*5);}
  let p=|pos:[f64;3]|[pos[0] as f32,pos[2] as f32];let a=segments(&h,"A","d",(0,0),3000,[0.,0.,2000.,40.],None,p);assert_eq!(a.len(),MAX_VISIBLE);}

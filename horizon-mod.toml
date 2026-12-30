@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.19"
-description = "0.27.19：洞穴地面批量加速及独立玩家方向箭头，保持地表地图与4区块采集。"
+version = "0.27.20"
+description = "0.27.20：地图连续白线足迹按真实移动距离截断，可设32到256格；保留地表和洞穴地图。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "12df04b80c018614954009b7f6a64250e820810ccc981d91a960ad6531916f89c5c82c763131310c6d1771ea02a937f880a44920f9bd147fe22d0477f5a93999"
+sha512 = "9721d50f33312ba5ff2ab8c2d0720b2436f03ce548f852aca98f04b194ccbc944705799dd703d3daa0c26513c99a5016638d8c4bff8070cb6bd487dc69b1b63c"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
