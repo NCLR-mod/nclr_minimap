@@ -94,9 +94,12 @@ static PROFILES:LazyLock<Mutex<Loaded>>=LazyLock::new(||Mutex::new(Loaded::defau
 fn lock<T>(m:&Mutex<T>)->std::sync::MutexGuard<'_,T>{m.lock().unwrap_or_else(|e|e.into_inner())}
 fn loaded_state(host:&dyn ClientHost,base:&str,dim:&str)->Option<std::sync::MutexGuard<'static,Loaded>>{
  let mut l=lock(&PROFILES);
- if base.is_empty(){*l=Loaded::default();return None}
+ // Missing identity is transient until an actual new base/level is
+ // confirmed. Never erase the previous catalog or manual confirmation just
+ // because a render callback temporarily cannot expose a player level.
+ if base.is_empty()||dim.is_empty(){return None}
  if l.base!=base{*l=Loaded{base:base.to_owned(),..Default::default()};}
- l.observe_dimension(dim);if dim.is_empty(){return None}
+ l.observe_dimension(dim);
  if l.catalog.is_none(){
   let now=host.millis();if now<l.retry_after{return None}
   if let Some(c)=read_catalog(host.data_files(),base){l.confirmed=!c.manual;l.catalog=Some(c)}else{l.retry_after=now.saturating_add(1000);return None}

@@ -788,7 +788,8 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
         return;
     }
     *lock(&LAST_TRANSITION)=Some(host.millis());
-    if !ensure_world(host){return}
+    let _=ensure_world(host);
+    if !view_ready(host){return}
     panel_reset(host);
     let camera = host.camera();
     let mut st = lock(&STATE);
@@ -1877,13 +1878,27 @@ fn finish_recovery(host:&dyn ClientHost){
 pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){OPEN.store(false,Ordering::Relaxed);CLOSE.store(false,Ordering::Relaxed);OPEN_KEY_LATCH.store(false,Ordering::Relaxed);*lock(&LAST_TRANSITION)=None;cancel_world_actions();cancel_jump(&mut lock(&STATE),host);let _=checkpoint_active(host);}
 pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{export::cancel();checkpoint_active(host)}
 
+/// A checkpoint being replayed/flushed must not turn an already confirmed
+/// archive into a missing archive. Only recording/unsafe operations pause;
+/// cached pixels, position and browsing controls are still available.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ArchiveAccess{Unavailable,ReadOnly,Ready}
+fn archive_access(observed:&str,cached:&str,blocked:bool,recovering:bool)->ArchiveAccess{
+    if observed.is_empty()||observed!=cached||blocked{ArchiveAccess::Unavailable}
+    else if recovering{ArchiveAccess::ReadOnly}else{ArchiveAccess::Ready}
+}
+fn view_access(host:&dyn ClientHost)->ArchiveAccess{
+    let key=compute_world_key(host);let st=lock(&STATE);
+    archive_access(&key,&st.world_key,st.storage_blocked,st.recovering)
+}
+fn view_ready(host:&dyn ClientHost)->bool{view_access(host)!=ArchiveAccess::Unavailable}
 pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
     let key=compute_world_key(host);let st=lock(&STATE);
-    (!key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering).then_some(key)
+    (archive_access(&key,&st.world_key,st.storage_blocked,st.recovering)==ArchiveAccess::Ready).then_some(key)
 }
 pub(crate) fn cached_archive(host:&dyn ClientHost)->Option<String>{
     let key=compute_world_key(host);let st=lock(&STATE);
-    (!key.is_empty()&&st.world_key==key&&!st.storage_blocked&&!st.recovering&&!st.save_error).then(||st.world_key.clone())
+    (archive_access(&key,&st.world_key,st.storage_blocked,st.recovering)!=ArchiveAccess::Unavailable).then_some(key)
 }
 fn world_ready(host:&dyn ClientHost)->bool{confirmed_archive(host).is_some()}
 fn cancel_world_actions(){
@@ -1899,6 +1914,10 @@ fn cancel_world_actions(){
 pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     let key=compute_world_key(host);
     {let st=lock(&STATE);if st.world_key==key{return !key.is_empty()&&!st.storage_blocked&&!st.recovering}}
+    // An unavailable session/level identity is not evidence that the player
+    // chose another archive. Keep the durable old scope in memory without
+    // sampling or showing it until the same identity is confirmed again.
+    if key.is_empty(){cancel_world_actions();let _=checkpoint_active(host);return false}
     cancel_world_actions();
     if !checkpoint_active(host){return false}
     {
@@ -2093,7 +2112,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let draw = &mut *event.draw;
     let screen = draw.size();
     *lock(&LAST_SCREEN) = screen;
-    if !world_ready(host){
+    let access=view_access(host);
+    if access==ArchiveAccess::Unavailable{
         GUI_HIDDEN.store(0,Ordering::Relaxed);
         cancel_jump(&mut lock(&STATE),host);
         draw.fill([0.,0.,screen[0],screen[1]],0xF0000000);
@@ -2185,7 +2205,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let frame = st.frames;
     // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
     let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
-    let (remaining, total) = if live && cfg.map&&cfg.record_new&&ram_available {
+    // Read-only replay may restore already committed disk tiles for viewing,
+    // but cannot acquire new world pixels into the immutable checkpoint.
+    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available {
         let player = host.local_player();
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
@@ -2212,7 +2234,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         (0, 0)
     };
 
-    if live && cfg.map && cfg.record_new && (remaining != total || remaining == 0) {
+    if access==ArchiveAccess::Ready && live && cfg.map && cfg.record_new && (remaining != total || remaining == 0) {
         st.dirty = true;
     }
 
@@ -2441,6 +2463,15 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         draw.text(&label, [lx, ry + 94.0], 0xFF_FF_D24A, true);
     }
 
+    if !hidden && access==ArchiveAccess::ReadOnly && st.save_error{
+        // A genuine IO error is actionable; ordinary background saves do
+        // not replace or overlay the map with a recovery warning.
+        let label="档案保存暂缓，已保留已有地图";
+        let x=(screen[0]-draw.text_width(label)-12.).max(2.);
+        let y=(ry+rh-36.).max(2.);
+        draw.fill([x-3.,y-2.,draw.text_width(label)+6.,14.],0xB0000000);
+        draw.text(label,[x,y],GOLD,true);
+    }
     if cfg.footsteps{
         crate::footsteps::draw(draw,&st.world_key,&view_dim,(layer_key.1,layer_key.2),t0,area,None,|p|[mx+((p[0]-cx)/scale)as f32,my+((p[2]-cz)/scale)as f32]);
     }
@@ -4525,7 +4556,7 @@ pub(crate) fn mouse_pressed(
     *lock(&LAST_SCREEN) = screen;
     let point = event.screen.mouse;
     let button = event.button;
-    if gui_hidden()&&world_ready(host){
+    if gui_hidden()&&view_ready(host){
         if button==0&&GUI_HIDDEN.load(Ordering::Relaxed)==2&&hit(reveal_rect(screen),point){
             toggle_map_gui(host,2);
         }else if button==0{
@@ -4534,7 +4565,7 @@ pub(crate) fn mouse_pressed(
         event.cancelled=true;return Flow::Cancel
     }
     if crate::profiles::mouse_pressed(host,screen,point,button,event.modifiers){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){
+    if !view_ready(host){
         if hit(side_rects(screen)[0],point){request_close();}
         else if button==0&&hit(tool_rect(12),point){crate::profiles::open(host,screen);}
         else if button==0&&hit(tool_rect(14),point)&&export::active(){export::cancel();}
@@ -4853,7 +4884,7 @@ pub(crate) fn mouse_released(
         event.cancelled=true;return Flow::Cancel;
     }
     if crate::profiles::mouse_released(event.button){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
+    if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
         if let Some(j)=st.jump.as_mut(){let _=j.widgets.mouse_released(event.button);event.cancelled=true;return Flow::Cancel;}
@@ -4881,7 +4912,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
     }
     if gui_hidden()&&!lock(&STATE).drag.as_ref().is_some_and(|d|d.button==event.button as i32){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::mouse_dragged(host,event.screen.mouse,event.button){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
+    if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
         let mut st = lock(&STATE);
         if let Some(j)=st.jump.as_mut(){let _=j.widgets.mouse_dragged(host,event.screen.mouse,event.button);event.cancelled=true;return Flow::Cancel;}
@@ -4941,7 +4972,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
         return Flow::Continue;
     }
     if crate::profiles::scroll([event.screen.rect[2],event.screen.rect[3]],event.scroll[1] as f64){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
+    if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {let st=lock(&STATE);if st.dialog.is_some()||st.jump.is_some(){event.cancelled=true;return Flow::Cancel;}}
     if lock(&STATE).drag.as_ref().is_some_and(|d|d.chunk.is_some()){
         event.cancelled=true;return Flow::Cancel;
@@ -4982,10 +5013,10 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if (toggle||event.key=="key.keyboard.escape")&&(event.repeat||recent(host)){
         event.cancelled=true;return Flow::Cancel
     }
-    if event.key=="key.keyboard.f1"{if !event.repeat&&world_ready(host){toggle_map_gui(host,1);}event.cancelled=true;return Flow::Cancel;}
+    if event.key=="key.keyboard.f1"{if !event.repeat&&view_ready(host){toggle_map_gui(host,1);}event.cancelled=true;return Flow::Cancel;}
     if gui_hidden()&&!hidden_key_allowed(event.key)&&!toggle{event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::key(host,event.key,event.modifiers){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){if event.key=="key.keyboard.escape"||toggle{request_close();}event.cancelled=true;return Flow::Cancel;}
+    if !view_ready(host){if event.key=="key.keyboard.escape"||toggle{request_close();}event.cancelled=true;return Flow::Cancel;}
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
     {
         let mut st = lock(&STATE);
@@ -5150,7 +5181,7 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     }
     if gui_hidden(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::char_typed(host,event.c){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){event.cancelled=true;return Flow::Cancel;}
+    if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
     let outcome=if let Some(j)=st.jump.as_mut(){j.widgets.char_typed(host,event.c)}
     else if let Some(dialog)=st.dialog.as_mut(){dialog.widgets.char_typed(host,event.c)}
@@ -5789,4 +5820,13 @@ fn xaero_clean_map_f1_uses_full_area_and_blocks_hidden_edit_controls(){
     assert!(recent_transition(110,Some(100)));
     assert!(!recent_transition(300,Some(100)));
     assert!(!recent_transition(0,Some(100)));
+}
+
+#[test]fn normal_checkpoint_keeps_map_visible_but_blocks_new_sampling(){
+    assert_eq!(archive_access("a","a",false,false),ArchiveAccess::Ready);
+    assert_eq!(archive_access("a","a",false,true),ArchiveAccess::ReadOnly);
+    assert_eq!(archive_access("a","a",false,false),ArchiveAccess::Ready);
+    assert_eq!(archive_access("a","a",true,true),ArchiveAccess::Unavailable);
+    assert_eq!(archive_access("b","a",false,true),ArchiveAccess::Unavailable);
+    assert_eq!(archive_access("","a",false,false),ArchiveAccess::Unavailable);
 }
