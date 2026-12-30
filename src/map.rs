@@ -141,6 +141,11 @@ const CACHE_CELL_CAP: usize = 120_000;
 const TILE_EDGE:i32=64;
 const TILE_MAGIC:&[u8;8]=b"NCLRTIL1";
 const TILE_CELLS:usize=(TILE_EDGE*TILE_EDGE) as usize;
+// Disk is authoritative; keep a bounded RAM working set and restore a few
+// complete regions before asking the world for new samples.
+const RESTORE_REGIONS_PER_FRAME:usize=4;
+const RESTORE_MS:u64=6;
+const FLUSH_INTERVAL:u32=4;
 
 
 const TEXT: u32 = 0xFFFF_FFFF;
@@ -234,6 +239,7 @@ struct Level {
     generation:u32,
     revision:u64,
     disk_retry:HashMap<(i32,i32),u64>,
+    disk_waiting:HashSet<(i32,i32)>,
     cells: HashMap<(i32, i32), Cell>,
     dirty_tiles:HashSet<(i32,i32)>,
     dirty_cells:HashSet<(i32,i32)>,
@@ -266,7 +272,7 @@ struct Level {
 impl Level {
     fn new() -> Self {
         Self {
-            generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,disk_retry:HashMap::new(),
+            generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,disk_retry:HashMap::new(),disk_waiting:HashSet::new(),
             cells: HashMap::new(),
             dirty_tiles:HashSet::new(),dirty_cells:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
@@ -297,7 +303,10 @@ impl Level {
         for _ in 0..budget.saturating_mul(4){
             if out.len()>=budget{break}
             let Some(k)=self.missing_queue.pop_front()else{break};
-            if self.missing.remove(&k)&&!recorded_sample(self,k){out.push(k);}
+            if self.missing.remove(&k)&&!recorded_sample(self,k){
+                if self.disk_seen.contains(&tile_of(k)){out.push(k);}
+                else{self.disk_waiting.insert(tile_of(k));}
+            }
         }
         out
     }
@@ -323,7 +332,7 @@ impl Level {
     fn clear(&mut self) {
         let before=self.cells.len();self.cells.retain(|k,_|self.dirty_cells.contains(k));
         if before!=self.cells.len(){self.revision=self.revision.wrapping_add(1);}
-        self.disk_seen.clear();self.disk_retry.clear();
+        self.disk_seen.clear();self.disk_retry.clear();self.disk_waiting.clear();
         self.pending.clear();
         self.cursor = 0;
         self.clear_missing();
@@ -1001,7 +1010,7 @@ fn recording_work(new:bool,existing:bool,live_map:bool,ticks:u32)->(bool,bool){
 }
 fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(Cell::recorded)}
 #[test]fn known_sample_cannot_enter_acquisition_after_disk_restore(){
- let mut l=Level::new();let a=(1,2);let b=(2,2);let c=(3,2);
+ let mut l=Level::new();let a=(1,2);let b=(2,2);let c=(3,2);l.disk_seen.insert(tile_of(a));
  l.cells.insert(a,Cell{color:0xff223344,..Cell::default()});l.cells.insert(b,Cell::default());
  assert!(recorded_sample(&l,a));assert!(!recorded_sample(&l,b));assert!(!recorded_sample(&l,c));
  for k in [a,b,c]{l.mark_missing(k)}
@@ -1933,8 +1942,14 @@ pub(crate) fn persist_tick(host:&mut dyn ClientHost){
     let ticks=cfg::ticks();let ready=ensure_world(host);
     if export::active()&&!export::preparing(){if ready{export::tick(host);return}else{export::cancel();}}
     if ticks%40==0 {let archive=compute_world_key(host);wc::observe(host,&archive);}
-    let (key,blocked)={let st=lock(&STATE);(st.world_key.clone(),st.storage_blocked)};
-    if !key.is_empty(){if blocked&&ticks%40==0&&compute_world_key(host)==key{load_cache(host,&key);}flush_tiles(host,&key,1);finish_recovery(host);}
+    let (key,blocked,urgent)={let st=lock(&STATE);(st.world_key.clone(),st.storage_blocked,st.recovering||dirty_pixels(&st.caches)>=BACKPRESSURE_CELLS/2)};
+    if !key.is_empty(){
+        if blocked&&ticks%40==0&&compute_world_key(host)==key{load_cache(host,&key);}
+        // Group several nearby observations before rewriting their region.
+        // Replay and high-water backpressure still flush every tick.
+        if urgent||ticks%FLUSH_INTERVAL==0{flush_tiles(host,&key,1);}
+        finish_recovery(host);
+    }
     if ticks%4==0{trim_global(&mut lock(&STATE));}
     if ticks%600==0{let _=checkpoint_active(host);}
     if export::preparing(){export::prepare_tick(host);}
@@ -2194,12 +2209,17 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     trim_global(&mut st);
     let ram_available=!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
-    // Lazily restore at most one region per render frame. Dragging should
-    // reuse the previous batch instead of starting disk IO while moving.
+    // Restore the exact visible layer first. Other resolutions are a
+    // display-only fallback and never displace the primary disk pass.
+    let mut disk_ready=false;
     if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
         let world_key=st.world_key.clone();let frame=st.frames;
+        let start=host.millis();
+        disk_ready=restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,RESTORE_REGIONS_PER_FRAME);
         let read_key=(restore_quantum(q,frame),layer_key.1,layer_key.2);
-        restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),read_key,cx,cz,step,cols,rows,frame,1);
+        if disk_ready&&read_key!=layer_key&&host.millis().saturating_sub(start)<RESTORE_MS&&cell_count(&st)<MAX_RAM_CELLS*3/4{
+            restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),read_key,cx,cz,step,cols,rows,frame,1);
+        }
     }
     // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
     let frame = st.frames;
@@ -2207,7 +2227,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
     // Read-only replay may restore already committed disk tiles for viewing,
     // but cannot acquire new world pixels into the immutable checkpoint.
-    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available {
+    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available&&disk_ready {
         let player = host.local_player();
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
@@ -2896,7 +2916,7 @@ fn scan(
     // 3) Only genuine samples of this resolution enter its archive.
     // Other resolutions are a display fallback, never a new observation.
     let budget=if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
-    let (ask,offsets,processed)=cache.levels.get(&key).map_or_else(
+    let (ask,offsets,processed)=cache.levels.get_mut(&key).map_or_else(
         ||(Vec::new(),Vec::new(),0),|level|plan_acquisition(level,budget));
     // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
     //     0.6.0 是一次性把 448 列全交给 `client_surface_heights`，再逐列探三格，
@@ -2928,7 +2948,7 @@ fn scan(
     (level.remaining(), level.pending.len())
 }
 
-fn plan_acquisition(level:&Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize){
+fn plan_acquisition(level:&mut Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize){
     let start=level.cursor.min(level.pending.len());
     let end=start.saturating_add(PENDING_PER_FRAME).min(level.pending.len());
     let mut ask=Vec::with_capacity(budget);
@@ -2936,6 +2956,12 @@ fn plan_acquisition(level:&Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize
     let mut processed=0;
     for (i,&k) in level.pending[start..end].iter().enumerate(){
         if level.cells.contains_key(&k){processed=i+1;continue}
+        // A missing resident pixel is not a new world pixel until the
+        // corresponding persistent region was successfully checked.
+        let tile=tile_of(k);
+        if !level.disk_seen.contains(&tile){
+            level.disk_waiting.insert(tile);processed=i+1;continue;
+        }
         if ask.len()>=budget{break}
         ask.push(k);offsets.push(i);processed=i+1;
     }
@@ -2950,12 +2976,12 @@ fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
     let coarse_key=(16,0,0);let fine_key=(1,0,0);
     insert_cell(&mut coarse,coarse_key,(0,0),Cell{color:0xff992211,..Cell::default()});
     let mut levels=HashMap::new();levels.insert(coarse_key,coarse);
-    let mut fine=Level::new();
+    let mut fine=Level::new();fine.disk_seen.insert((0,0));
     fine.pending=vec![(1,0),(2,0),(3,0),(4,0),(5,0),(6,0)];
     insert_cell_inner(&mut fine,fine_key,(3,0),Cell{color:0xff112299,..Cell::default()},false);
     insert_cell_inner(&mut fine,fine_key,(5,0),Cell{color:0xff112299,..Cell::default()},false);
     assert!(resolve_local(&levels,&[coarse_key],1,(1,0)).is_some());
-    let(ask,offsets,processed)=plan_acquisition(&fine,3);
+    let(ask,offsets,processed)=plan_acquisition(&mut fine,3);
     assert_eq!(ask,vec![(1,0),(2,0),(4,0)]);
     assert_eq!(offsets,vec![0,1,3]);
     assert_eq!(processed,5);
@@ -2965,7 +2991,7 @@ fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
     assert_eq!(acquisition_advance(&offsets,processed,3),5);
     assert!(fine.dirty_cells.is_empty()&&!fine.cells.contains_key(&(1,0)));
     fine.cursor=acquisition_advance(&offsets,processed,1);
-    assert_eq!(plan_acquisition(&fine,3).0,vec![(2,0),(4,0),(6,0)]);
+    assert_eq!(plan_acquisition(&mut fine,3).0,vec![(2,0),(4,0),(6,0)]);
 }
 
 /// 按当前视野重排队列：从玩家脚下那一格开始，一圈一圈往外生成，缺的才入队。
@@ -5372,8 +5398,8 @@ fn disk_tile_ready(level:&Level,tile:(i32,i32),now:u64)->bool{
  !level.disk_seen.contains(&tile)&&level.disk_retry.get(&tile).is_none_or(|&until|now>=until)
 }
 #[allow(clippy::too_many_arguments)]
-fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key:LevelKey,cx:f64,cz:f64,step:f64,cols:i32,rows:i32,frame:u64,budget:usize){
- if world.is_empty()||!can_open_layer(cache,key){return}
+fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key:LevelKey,cx:f64,cz:f64,step:f64,cols:i32,rows:i32,frame:u64,budget:usize)->bool{
+ if world.is_empty()||!can_open_layer(cache,key){return false}
  let q=key.0.max(1);let center=tile_of((grid(cx,q),grid(cz,q)));
  let a=tile_of((grid(cx-cols as f64*step/2.,q),grid(cz-rows as f64*step/2.,q)));
  let b=tile_of((grid(cx+cols as f64*step/2.,q),grid(cz+rows as f64*step/2.,q)));
@@ -5381,23 +5407,35 @@ fn restore_view(host:&dyn ClientHost,world:&str,dim:&str,cache:&mut DimCache,key
  if level.cells.len()>MAX_CELLS_PER_LEVEL{trim_tiles(level,grid(cx,q),grid(cz,q));}
  let now=host.millis();
  level.disk_retry.retain(|_,until|*until>now);
+ level.disk_waiting.retain(|t|(t.0-center.0).abs()<=16&&(t.1-center.1).abs()<=16);
  if level.disk_seen.len()>2048{level.disk_seen.retain(|t|(t.0-center.0).abs()<16&&(t.1-center.1).abs()<16);}
  let mut missing=Vec::new();
  for z in a.1.max(center.1-16)..=b.1.min(center.1+16){for x in a.0.max(center.0-16)..=b.0.min(center.0+16){
   if disk_tile_ready(level,(x,z),now){missing.push((x,z));}
  }}
  missing.sort_unstable_by_key(|t|(t.0-center.0).pow(2)+(t.1-center.1).pow(2));
+ let count=missing.len();let mut attempted=0;
  for tile in missing.into_iter().take(budget){
-  let Ok(data)=read_tile_files(host.data_files(),world,dim,key,tile)else{defer_disk_tile(level,tile,now);continue};
-  let need=data.keys().filter(|k|!level.cells.contains_key(k)).count();
-  // The old cap returned before reading even a missing tile. A large, closed
-  // recording cache could therefore never show archived terrain again.
-  if !make_room_for_tile(level,tile,center,need){defer_disk_tile(level,tile,now);continue}
-  level.disk_seen.insert(tile);
-  if data.is_empty(){continue}
-  for(k,c)in data{if !recorded_sample(level,k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
-  level.built_cols=-1;
+  if attempted>0&&host.millis().saturating_sub(now)>=RESTORE_MS{break}
+  attempted+=1;
+  restore_region(host.data_files(),world,dim,key,level,tile,center,now);
  }
+ attempted==count
+}
+// Read at most once while the region is resident, including a confirmed
+// absent region. A failed read never grants permission to resample/overwrite.
+fn restore_region(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,level:&mut Level,tile:(i32,i32),center:(i32,i32),now:u64)->bool{
+ if level.disk_seen.contains(&tile){return true}
+ let Ok(data)=read_tile_files(files,world,dim,key,tile)else{defer_disk_tile(level,tile,now);return false};
+ let need=data.keys().filter(|k|!level.cells.contains_key(k)).count();
+ if !make_room_for_tile(level,tile,center,need){defer_disk_tile(level,tile,now);return false}
+ level.disk_seen.insert(tile);
+ for(k,c)in data{if !recorded_sample(level,k)||level.legacy_cells.contains(&k){insert_cell_inner(level,key,k,c,false);}}
+ // Pending acquisition already checks live residency. Loading a region
+ // does NOT invalidate and rebuild a full-screen queue. Only recovering a
+ // region skipped due to a prior disk error needs a new acquisition pass.
+ if level.disk_waiting.remove(&tile){level.built_cols=-1;}
+ true
 }
 fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  if !explore&&!refresh{return}
@@ -5417,8 +5455,8 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  // Same layer key as the fullscreen renderer. In particular a fixed layer
  // remains fixed; moving in another dimension cannot relabel these samples.
  let cave=roofed(&dim)&&cache.cave.mode==0;
- restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,1);
- if explore{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);}
+ let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,2);
+ if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
  // explored world. Only ask the host about already loaded chunks.
  if refresh{
@@ -5550,6 +5588,31 @@ mod archive_transaction_tests {
   fn list(&self,_:&ConfigPath,_:Option<&str>,_:u32)->Result<Vec<ConfigEntry>,ConfigFileError>{Ok(vec![])}
   fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
   fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("archive must not delete user files")}
+ }
+ #[test] fn persisted_region_wins_before_new_acquisition_without_repacking(){
+  let files=Files::default();let key=(1,0,0);let tile=(0,0);
+  let mut disk=HashMap::new();disk.insert((1,1),c(0xff123456));
+  files.write(&ConfigPath::new(&tile_name(A,D,key,tile)).unwrap(),&tile_encode(&disk,tile)).unwrap();
+  let mut l=Level::new();l.pending=vec![(1,1),(2,1)];l.built_cols=128;
+  assert!(restore_region(&files,A,D,key,&mut l,tile,tile,10));
+  assert_eq!(l.built_cols,128);assert!(l.dirty_cells.is_empty());
+  let (ask,_,_)=plan_acquisition(&mut l,32);assert_eq!(ask,vec![(2,1)]);
+  files.fail_read.set(true);
+  assert!(restore_region(&files,A,D,key,&mut l,tile,tile,20));
+  assert_eq!(l.cells[&(1,1)].color,0xff123456);
+ }
+ #[test] fn disk_error_is_not_unexplored_and_recovers_without_starving_neighbors(){
+  let files=Files::default();let key=(1,0,0);let mut l=Level::new();
+  l.pending=vec![(1,1),(65,1)];l.built_cols=128;
+  files.fail_read.set(true);
+  assert!(!restore_region(&files,A,D,key,&mut l,(0,0),(0,0),10));
+  files.fail_read.set(false);
+  assert!(restore_region(&files,A,D,key,&mut l,(1,0),(0,0),10));
+  let (ask,_,processed)=plan_acquisition(&mut l,32);assert_eq!(ask,vec![(65,1)]);assert_eq!(processed,2);
+  assert!(l.disk_waiting.contains(&(0,0)));
+  assert!(restore_region(&files,A,D,key,&mut l,(0,0),(0,0),3000));
+  assert_eq!(l.built_cols,-1);assert!(l.disk_waiting.is_empty());
+  assert_eq!(plan_acquisition(&mut l,32).0,vec![(1,1),(65,1)]);
  }
  const A:&str="sp_world_a_1234";const B:&str="sp_world_b_5678";const D:&str="minecraft:overworld";const E:&str="minecraft:the_end";
  fn c(color:u32)->Cell{Cell{y:70,top:71,color,biome:0xffeeffff,sky_light:15,block_light:6,..Default::default()}}

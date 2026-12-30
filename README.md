@@ -3,7 +3,7 @@
 NCLR / Horizon 客户端模组：角落小地图、全屏世界地图、路点（标点）与标点传送。
 
 - id: `nclr_minimap`，显示名：小地图
-- 当前版本：0.27.0
+- 当前版本：0.27.10
   - 0.11.2：全屏地图显示玩家白色箭头；小地图外框与覆盖层改挂 `render_gui_post` 低图层，成就弹窗/按键显示都在小地图之上。
   - 0.11.3：点标点可直接传送（标点菜单：传送 / 跨维度 / 删除）；修复地图传送落在空中摔死（按目标列真实高度落脚，跨维度和未加载区块先落地再修正）。
 
@@ -98,3 +98,7 @@ Tests: 46/46 native; 13.59s WASM; official HMOD, 3 stdlibs, API/init/registratio
 Original author changelog b1.3 (August 30, 2016), https://chocolateminecraft.com/update.php?mod_id=2: independently stop loading new chunks, stop updating explored chunks, or both. The NCLR map stores sampled terrain pixels rather than Java's original chunk images. Options > Mods now exposes independent persistent world-map exploration and refresh switches. New exploration governs both background and open world-map scans; known-pixel refresh is only a small, bounded pass over existing nonzero recorded terrain at the actual player's location and correct recording dimension, including while viewing the live fullscreen map. The fullscreen acquisition pass is not duplicated. Both disabled means no new map probes; existing map region files remain readable and browsable, cross-resolution display still uses recorded samples, and outstanding dirty writes still persist. Disabling acquisition does not erase data, change archive, waypoint, minimap display or layer format. Device options and actual archiving behavior still require testing.
 
 48/48 native tests passed, including all four recording policy combinations, fullscreen no-duplicate behavior, and excluding pixels already recorded after disk restore from the acquisition queue.
+
+## 0.27.10 — 磁盘优先世界地图
+
+- 保留原本 NCLRTIL1 64×64 持久化分区、世界/维度/档案/采样层隔离和原检查点。打开地图按当前位置优先读取真实磁盘数据，每帧最多四分区、在区间检查 6ms 时间预算；不再每读一个分区就重建整屏采集队列。其他缩放层仅作显示回退。磁盘已记录像素不重新探测，缺失且确认磁盘可读的区块才采集。读取失败不会当作空白区覆盖；恢复后继续采集，其他区域不受影响。合并普通分区写入，每四 tick 写一次，恢复及积压时仍逐 tick 写入。保留有限 RAM 层和区域淘汰、损坏重试和退出检查点。设备实际读取速度仍需实测。
