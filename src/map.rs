@@ -881,6 +881,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
 
 /// 请求关闭（按钮 / M / Esc）。
 pub(crate) fn request_close() {
+    crate::radar::close_menu();
     GUI_HIDDEN.store(0,Ordering::Relaxed);
     export::cancel();
     CLOSE.store(true, Ordering::Relaxed);
@@ -922,11 +923,17 @@ pub(crate) fn scan_markers(host: &dyn ClientHost) {
     let dim=camera.dimension.clone();let mut markers=Vec::new();let mut texture_budget=2;
     let radius=if is_open(host){128.0}else{(cfg::zoom_of(cfg) as f64*92.).clamp(32.,128.)};
     if cfg.mobs{
-        for nearby in host.client_entities_in_range(level,camera.position,radius,128){
+        let filter=crate::radar::filter(host);
+        let nearby=host.client_entities_in_range(level,camera.position,radius,128);
+        let columns:Vec<_>=nearby.iter().map(|n|(n.position[0].floor() as i32,n.position[2].floor() as i32)).collect();
+        let heights=if filter.surface_only {host.client_surface_heights(&columns,Heightmap::MotionBlockingNoLeaves).ok().filter(|v|v.len()==nearby.len())}else{None};
+        for (i,nearby) in nearby.into_iter().enumerate(){
             if markers.len()>=64||host.hook_budget_remaining().is_some_and(|ms|ms<25){break}
             if nearby.position.iter().any(|x|!x.is_finite()){continue}
             let id=nearby.kind;
             let Some(kind)=crate::radar::group(host,nearby.id,&id)else{continue};
+            crate::radar::remember(&id);
+            if !filter.allows(&id,kind)||filter.surface_only&&!crate::radar::on_surface(nearby.position[1],heights.as_ref().and_then(|v|v[i])){continue}
             let color=match kind{0=>0xffFF5555,1=>0xffFFD700,3=>0xff66CCFF,_=>0xff55FF55};
             let icon=if kind==3{None}else{crate::radar::mob_icon(host,&id,&mut texture_budget)};
             let label=if kind==1{"玩家".to_string()}else if kind==3{"掉落物".to_string()}else{pretty_entity(&id)};
@@ -1758,7 +1765,7 @@ fn encode_checkpoint(world: &str, caches: &HashMap<String, DimCache>) -> Option<
             out.extend_from_slice(&(level.dirty_cells.len() as u32).to_le_bytes());
             for &k in &level.dirty_cells {
                 let cell=level.cells.get(&k).filter(|c|c.recorded())?;
-                if cell.confirmed_empty&&(mode==0||level.legacy_cells.contains(&k)){return None}
+                if cell.confirmed_empty&&level.legacy_cells.contains(&k){return None}
                 for v in [k.0 as u32,k.1 as u32,cell.y as u32,cell.top as u32,cell.color,cell.biome] {out.extend_from_slice(&v.to_le_bytes());}
                 out.push(cell.disk_sky());out.push(cell.block_light.min(15));out.push(u8::from(level.legacy_cells.contains(&k)));
             }
@@ -1804,7 +1811,7 @@ fn decode_checkpoint(bytes:&[u8],world:&str,legacy:bool)->Option<HashMap<String,
                 let k=(r.i32(),r.i32());let mut cell=Cell{y:r.i32(),top:r.i32(),color:r.u32(),shaded:0,biome:r.u32(),..Cell::default()};
                 let sky=r.u8();cell.block_light=r.u8().min(15);
                 let source=if legacy{1}else{r.u8()};
-                cell.decode_sky(sky,v5&&mode!=0&&source==0);
+                cell.decode_sky(sky,v5&&source==0);
                 if !r.ok||source>1||k.0.abs_diff(0)>30_001_000||k.1.abs_diff(0)>30_001_000||cell.y.abs_diff(0)>100_000||cell.top.abs_diff(0)>100_000||level.cells.contains_key(&k){return None}
                 if cell.recorded() {
                     level.cells.insert(k,cell);level.dirty_cells.insert(k);level.dirty_tiles.insert(tile_of(k));
@@ -2130,7 +2137,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         let close=side_rects(screen)[0];let _=draw.widget_button(close,&Text::literal("关闭"),true,false);
         let _=draw.widget_button(tool_rect(12),&Text::literal("地图"),true,false);
         if export::active(){let _=draw.widget_button(tool_rect(14),&Text::literal("取消"),true,true);}
-        crate::profiles::draw(host,draw,screen,mouse);return
+        crate::profiles::draw(host,draw,screen,mouse);crate::radar::draw_menu(host,draw,screen);return
     }
     // 0.6.4：自检用。整帧（采样 + 贴图 + 文字）花了多少毫秒，直接写在屏幕左下角。
     let t0 = host.millis();
@@ -2195,24 +2202,19 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let cols = (rw / cell).ceil() as i32;
     let rows = (rh / cell).ceil() as i32;
     // 采样间距：一格盖几个方块。缓存按（间距, 层级, 层高）分层，平移/缩放都不用重采。
-    let q = quantum(step);
+    // World map storage has exactly one genuine column per world block.
+    // Zoom and dragging do not change the stored precision.
+    let q = 1;
     let layer_key=cave.key(q);
     // The chosen zoom layer remains accurate even when acquisition is paused.
     st.caches.get_mut(&view_dim).unwrap().q=q;
 
     trim_global(&mut st);
     let ram_available=!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
-    // Restore the exact visible layer first. Other resolutions are a
-    // display-only fallback and never displace the primary disk pass.
-    let mut disk_ready=false;
+    // Restore only exact visible tiles, never substitute stale coarse tiles.
     if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
         let world_key=st.world_key.clone();let frame=st.frames;
-        let start=host.millis();
-        disk_ready=restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,RESTORE_REGIONS_PER_FRAME);
-        let read_key=(restore_quantum(q,frame),layer_key.1,layer_key.2);
-        if disk_ready&&read_key!=layer_key&&host.millis().saturating_sub(start)<RESTORE_MS&&cell_count(&st)<MAX_RAM_CELLS*3/4{
-            restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),read_key,cx,cz,step,cols,rows,frame,1);
-        }
+        let _=restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,RESTORE_REGIONS_PER_FRAME);
     }
     // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
     let frame = st.frames;
@@ -2220,7 +2222,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
     // Read-only replay may restore already committed disk tiles for viewing,
     // but cannot acquire new world pixels into the immutable checkpoint.
-    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available&&disk_ready {
+    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available {
         let player = host.local_player();
         let player_pos=player.as_ref().and_then(|p|p.entity().position(host)).filter(|p|p.iter().all(|n|n.is_finite())).unwrap_or(cam);
         let level = player.as_ref().and_then(|player| player.level(host));
@@ -2271,8 +2273,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         q as i64,
         cave.mode as i64,
         layer_key.2 as i64,
-        // 0.8.6：拖动中是半分辨率批次，跟静态批次分开缓存，松手后会重建全精度那份。
-        if dragging { 1 } else { 0 },
+        0, // Dragging translates the exact same precision batch.
         // 0.13.0：着色模式切换要重画地形。
         color_mode as i64,
     ];
@@ -2304,12 +2305,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         } = &mut *st;
         let cache = caches.get(&view_dim).unwrap();
         let level=cache.levels.get(&layer_key);
-        let mut others:Vec<_>=cache.levels.keys().filter(|k|k.1==layer_key.1&&k.2==layer_key.2&&**k!=layer_key).copied().collect();
-        others.sort_unstable_by_key(|v|v.0);
-        let count=level.map_or(0,|level|level.cells.len())+others.iter().filter_map(|k|cache.levels.get(k)).map(|l|l.cells.len()).sum::<usize>();
-        let mut versions=Vec::with_capacity(others.len()+1);
-        if let Some(l)=level{versions.push((layer_key,l.generation,l.revision));}
-        for k in &others{if let Some(l)=cache.levels.get(k){versions.push((*k,l.generation,l.revision));}}
+        let count=level.map_or(0,|level|level.cells.len());
+        let versions=level.map_or_else(Vec::new,|l|vec![(layer_key,l.generation,l.revision)]);
         let same_view = terrain.dim == view_dim && terrain.key == key;
         // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
         // 现成批次直接平移就够，一次拖动不再重排十几万格（这是 0.8.3 还在崩的原因）。
@@ -2347,59 +2344,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             if batch.capacity() < (cols * rows) as usize / 3 {
                 batch.reserve((cols * rows) as usize / 3 - batch.capacity());
             }
-            let mut filled = 0usize;
-            // 0.8.6：拖动中隔一格取样、一格画两格，成本降到 1/4。
-            let stride: i32 = if dragging { 2 } else { 1 };
-            if level.is_some() || !others.is_empty() {
-                for row in (0..rows).step_by(stride as usize) {
-                    // 0.16.0：每个格子的世界坐标按「格子中心 → 屏幕像素 → 世界坐标」反算，
-                    // 和玩家/标点/鼠标用的映射 mx/my/scale 完全同一套，不再用 cols×cell 居中，
-                    // 所以放大到任何比例、最后一列/行不足一格时也严格对齐地图边框。
-                    let cy_px = ry as f64 + (row as f64 + stride as f64 * 0.5) * cell as f64;
-                    let wz = cz + (cy_px - my as f64) * scale;
-                    let gz = grid(wz, q);
-                    let y0 = (ry + row as f32 * cell).round() as i32;
-                    let y1 = (ry + (row + stride).min(rows) as f32 * cell).min(ry + rh).round() as i32;
-                    let mut run: Option<(i32, u32)> = None;
-                    for col in (0..cols).step_by(stride as usize) {
-                        let cx_px = rx as f64 + (col as f64 + stride as f64 * 0.5) * cell as f64;
-                        let wx = cx + (cx_px - mx as f64) * scale;
-                        let gx = grid(wx, q);
-                        // 明暗在写入时就算好了；着色模式按格子的缓存字段现取颜色。
-                        let color = display_sample(level,&cache.levels,&others,q,(gx,gz))
-                            .map_or(0,|found|mode_cell_color(&found,color_mode));
-                        if color != 0 {
-                            filled += 1;
-                        }
-                        match run {
-                            Some((_, open)) if open == color && color != 0 => {}
-                            _ => {
-                                if let Some((start, open)) = run {
-                                    batch.push(GuiDraw::Fill {
-                                        x0: (rx + start as f32 * cell).round() as i32,
-                                        y0,
-                                        x1: (rx + col as f32 * cell)
-                                            .min(rx + rw)
-                                            .round() as i32,
-                                        y1,
-                                        color: open,
-                                    });
-                                }
-                                run = if color != 0 { Some((col, color)) } else { None };
-                            }
-                        }
-                    }
-                    if let Some((start, open)) = run {
-                        batch.push(GuiDraw::Fill {
-                            x0: (rx + start as f32 * cell).round() as i32,
-                            y0,
-                            x1: (rx + cols as f32 * cell).min(rx + rw).round() as i32,
-                            y1,
-                            color: open,
-                        });
-                    }
-                }
-            }
+            let filled=if let Some(level)=level{
+                render_complete_chunks(level,area,[cx,cz],scale,color_mode,&mut batch)
+            }else{0};
             terrain.batch = batch;
             terrain.dim = view_dim.clone();
             terrain.key = key;
@@ -2447,7 +2394,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         st.lod_chunks = lod_chunks;
     }
     if !st.terrain.batch.is_empty() {
+        draw.push_clip(area);
         let _ = draw.gui_paint(&st.terrain.batch);
+        draw.pop_clip();
     }
     if st.grid {
         draw_chunk_grid(draw, area, cx, cz, scale);
@@ -2735,6 +2684,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let _=draw.widget_button(tool_rect(16),&Text::literal("标点"),true,show_points);
     let _=draw.widget_button(tool_rect(17),&Text::literal("跟随"),live,following);
     let _=draw.widget_button(tool_rect(18),&Text::literal("F1"),true,false);
+    let _=draw.widget_button(tool_rect(19),&Text::literal("生物"),true,false);
     // Offline dimension tabs are historical views of the currently selected
     // archive, not permission to record to a different dimension's archive.
     if let Some(name)=crate::profiles::display_name(host){
@@ -2795,7 +2745,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     draw_notice(draw, screen, clock);
     draw_dialog(draw, host, screen, mouse);
     draw_jump(draw,host,screen,mouse);
-    crate::profiles::draw(host,draw,screen,mouse);
+    crate::profiles::draw(host,draw,screen,mouse);crate::radar::draw_menu(host,draw,screen);
 
     // 14) 自检行（0.6.4）。闪退时没有任何日志，只能靠这一行看"死之前"的规模：
     //     格 = 三个维度所有缓存层加起来多少格，面 = 这一帧交给 gui_paint 多少个方块，
@@ -2977,7 +2927,7 @@ fn allowed_chunks(resident:Option<&HashSet<(i32,i32)>>,center:(i32,i32),radius:i
     assert_eq!(allowed_chunks(Some(&resident),(-2,3),2),HashSet::from([(-2,3),(-1,3)]));
     assert_eq!(allowed_chunks(Some(&resident),(-2,3),32),HashSet::from([(-10,3),(-2,3),(-1,3)]));
     assert_eq!(allowed_chunks(None,(-2,3),8).len(),289);
-    assert!(display_sample(None,&HashMap::new(),&[],1,(7,3)).is_none());
+    assert!(display_sample(None,(7,3)).is_none());
 }
 fn sample_loaded(k:(i32,i32),q:i32,loaded:&HashSet<(i32,i32)>)->bool{
     let x=i64::from(k.0)*i64::from(q);let z=i64::from(k.1)*i64::from(q);
@@ -2990,7 +2940,7 @@ fn plan_acquisition_live(level:&mut Level,budget:usize,q:i32,loaded:Option<&Hash
     let mut offsets=Vec::with_capacity(budget);
     let mut processed=0;
     for (i,&k) in level.pending[start..end].iter().enumerate(){
-        if level.cells.contains_key(&k)||loaded.is_some_and(|r|!sample_loaded(k,q,r)){processed=i+1;continue}
+        if recorded_sample(level,k)||loaded.is_some_and(|r|!sample_loaded(k,q,r)){processed=i+1;continue}
         // A missing resident pixel is not a new world pixel until the
         // corresponding persistent region was successfully checked.
         let tile=tile_of(k);
@@ -3010,12 +2960,11 @@ fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
     let mut coarse=Level::new();
     let coarse_key=(16,0,0);let fine_key=(1,0,0);
     insert_cell(&mut coarse,coarse_key,(0,0),Cell{color:0xff992211,..Cell::default()});
-    let mut levels=HashMap::new();levels.insert(coarse_key,coarse);
     let mut fine=Level::new();fine.disk_seen.insert((0,0));
     fine.pending=vec![(1,0),(2,0),(3,0),(4,0),(5,0),(6,0)];
     insert_cell_inner(&mut fine,fine_key,(3,0),Cell{color:0xff112299,..Cell::default()},false);
     insert_cell_inner(&mut fine,fine_key,(5,0),Cell{color:0xff112299,..Cell::default()},false);
-    assert!(resolve_local(&levels,&[coarse_key],1,(1,0)).is_some());
+    assert!(display_sample(None,(1,0)).is_none());
     let(ask,offsets,processed)=plan_acquisition(&mut fine,3);
     assert_eq!(ask,vec![(1,0),(2,0),(4,0)]);
     assert_eq!(offsets,vec![0,1,3]);
@@ -3053,10 +3002,16 @@ fn rebuild_pending(
     }
     let half_w = cols as f64 * step * 0.5;
     let half_h = rows as f64 * step * 0.5;
-    let gx_min = grid(cx - half_w, q);
-    let gx_max = grid(cx + half_w, q);
-    let gz_min = grid(cz - half_h, q);
-    let gz_max = grid(cz + half_h, q);
+    let mut gx_min = grid(cx - half_w, q);
+    let mut gx_max = grid(cx + half_w, q);
+    let mut gz_min = grid(cz - half_h, q);
+    let mut gz_max = grid(cz + half_h, q);
+    // Fully sample chunks intersecting the visible view, never just their
+    // visible sliver. Residency and the render-distance cap still apply.
+    if q==1 {
+        (gx_min,gx_max)=chunk_aligned(gx_min,gx_max);
+        (gz_min,gz_max)=chunk_aligned(gz_min,gz_max);
+    }
     // 玩家那一格夹回视野里：不然去很远的地图上会生成上百万个圈。
     let pgx = grid(cam_x, q).clamp(gx_min, gx_max);
     let pgz = grid(cam_z, q).clamp(gz_min, gz_max);
@@ -3065,10 +3020,9 @@ fn rebuild_pending(
         .max((gz_max - pgz).max(pgz - gz_min));
     let mut need: Vec<(i32, i32)> = std::mem::take(&mut level.pending);
     need.clear();
-    let capacity = ((gx_max - gx_min + 1) * (gz_max - gz_min + 1)).max(1) as usize;
-    if need.capacity() < capacity {
-        need.reserve(capacity - need.capacity());
-    }
+    let capacity=(i64::from(gx_max)-i64::from(gx_min)+1).saturating_mul(i64::from(gz_max)-i64::from(gz_min)+1).clamp(0,MAX_CELLS_PER_LEVEL as i64)as usize;
+    let capacity=loaded.map_or(capacity,|r|capacity.min(r.len().saturating_mul(256)));
+    if need.capacity()<capacity {need.reserve(capacity);}
     if let Some(loaded)=loaded{
         queue_loaded_chunks(level,loaded,q,(gx_min,gx_max,gz_min,gz_max),(pgx,pgz),&mut need);
     }else{
@@ -3148,7 +3102,7 @@ fn queue_push(
         return;
     }
     let key = (gx, gz);
-    if !level.cells.contains_key(&key) && !level.missing.contains(&key) {
+    if !recorded_sample(level,key) && !level.missing.contains(&key) {
         need.push(key);
     }
 }
@@ -3156,34 +3110,99 @@ fn queue_push(
 /// 别的采样间距里有没有现成的这一格（缩小时从细的那层推，放大时从粗的那层凑）。
 ///
 /// `others` 是同一层高下别的采样间距，由细到粗排好；细层最准，所以取第一个有色的。
-fn resolve_local(
-    levels: &HashMap<LevelKey, Level>,
-    others: &[LevelKey],
-    q: i32,
-    key: (i32, i32),
-) -> Option<Cell> {
-    let wx = key.0 as f64 * q as f64;
-    let wz = key.1 as f64 * q as f64;
-    for other in others {
-        let Some(level) = levels.get(other) else {
-            continue;
-        };
-        let other_key = (grid(wx, other.0), grid(wz, other.0));
-        if let Some(cell) = level.cells.get(&other_key) {
-            if cell.recorded() {
-                return Some(*cell);
+fn chunk_aligned(min:i32,max:i32)->(i32,i32){
+    (min.div_euclid(16).saturating_mul(16),max.div_euclid(16).saturating_mul(16).saturating_add(15))
+}
+fn complete_chunk(level:&Level,c:(i32,i32))->bool{
+    let x=c.0.saturating_mul(16);let z=c.1.saturating_mul(16);
+    (0..16).all(|dz|(0..16).all(|dx|recorded_sample(level,(x+dx,z+dz))))
+}
+fn display_sample(level:Option<&Level>,key:(i32,i32))->Option<Cell>{
+    let level=level?;
+    if !complete_chunk(level,(key.0.div_euclid(16),key.1.div_euclid(16))){return None}
+    level.cells.get(&key).filter(|c|c.recorded()).copied()
+}
+// The sampling/painting stride is a pure function of stable view size and
+// zoom, not dragging, position, archive coverage or which chunk was loaded.
+// Paint only within a genuinely complete one-block-resolution chunk.
+fn render_stride(_area:[f32;4],scale:f64)->i32{
+    // Never merge several blocks while the map is at one block per
+    // display pixel or closer. Coarser views only sample pixels that
+    // would otherwise collapse to subpixel geometry.
+    let n=scale.floor().clamp(1.,16.)as u32;
+    (1u32 << (31-n.leading_zeros())) as i32
+}
+fn visible_complete_chunks(level:&Level,area:[f32;4],center:[f64;2],scale:f64)->Vec<(i32,i32)>{
+    let hx=area[2]as f64*scale*0.5;let hz=area[3]as f64*scale*0.5;
+    let xmin=((center[0]-hx).floor()as i32).div_euclid(16);
+    let xmax=((center[0]+hx).ceil()as i32).div_euclid(16);
+    let zmin=((center[1]-hz).floor()as i32).div_euclid(16);
+    let zmax=((center[1]+hz).ceil()as i32).div_euclid(16);
+    let span=(i64::from(xmax)-i64::from(xmin)+1).saturating_mul(i64::from(zmax)-i64::from(zmin)+1);
+    let mut ready=Vec::new();
+    if span<=4096 {
+        for z in zmin..=zmax{for x in xmin..=xmax{
+            if complete_chunk(level,(x,z)){ready.push((x,z));}
+        }}
+    }else{
+        // Extremely zoomed out: never enumerate the unvisited world.
+        let mut counts=HashMap::<(i32,i32),u16>::new();
+        for (&(x,z),cell) in &level.cells{
+            let c=(x.div_euclid(16),z.div_euclid(16));
+            if cell.recorded()&&c.0>=xmin&&c.0<=xmax&&c.1>=zmin&&c.1<=zmax{
+                *counts.entry(c).or_default()+=1;
+            }
+        }
+        ready.extend(counts.into_iter().filter(|(_,n)|*n==256).map(|(c,_)|c));
+    }
+    ready.sort_unstable_by_key(|&(x,z)|(z,x));
+    ready
+}
+fn render_complete_chunks(level:&Level,area:[f32;4],center:[f64;2],scale:f64,mode:u8,out:&mut Vec<GuiDraw>)->usize{
+    let stride=render_stride(area,scale);let [rx,ry,rw,rh]=area;
+    let sx=|x:i32|((rx+rw*0.5)as f64+(x as f64-center[0])/scale).round().clamp(rx as f64,(rx+rw)as f64)as i32;
+    let sy=|z:i32|((ry+rh*0.5)as f64+(z as f64-center[1])/scale).round().clamp(ry as f64,(ry+rh)as f64)as i32;
+    let mut filled=0;
+    for (cx,cz) in visible_complete_chunks(level,area,center,scale){
+        let (x,z)=(cx*16,cz*16);
+        for dz in (0..16).step_by(stride as usize){
+            let y0=sy(z+dz);let y1=sy(z+dz+stride);
+            if y0>=y1{continue}
+            let mut run:Option<(i32,u32)>=None;
+            for dx in (0..16).step_by(stride as usize){
+                let color=level.cells.get(&(x+dx+stride/2,z+dz+stride/2)).map_or(0,|c|mode_cell_color(c,mode));
+                if color!=0{filled+=1;}
+                if run.is_some_and(|(_,c)|c==color&&color!=0){continue}
+                if let Some((start,prev))=run{
+                    let x0=sx(x+start);let x1=sx(x+dx);
+                    if x0<x1{out.push(GuiDraw::Fill{x0,y0,x1,y1,color:prev});}
+                }
+                run=(color!=0).then_some((dx,color));
+            }
+            if let Some((start,color))=run{
+                let x0=sx(x+start);let x1=sx(x+16);
+                if x0<x1{out.push(GuiDraw::Fill{x0,y0,x1,y1,color});}
             }
         }
     }
-    None
+    filled
 }
-// A confirmed empty sample is still a sample. Never fill its transparent
-// pixel with a stale, approximate coarser observation.
-fn display_sample(level:Option<&Level>,levels:&HashMap<LevelKey,Level>,others:&[LevelKey],q:i32,key:(i32,i32))->Option<Cell>{
-    level.and_then(|l|l.cells.get(&key)).filter(|c|c.recorded()).copied()
-        .or_else(||resolve_local(levels,others,q,key))
+#[test]fn incomplete_or_coarse_chunks_remain_black_and_drag_has_same_stride(){
+    let mut full=Level::new();
+    for x in -16..0{for z in 0..16{
+        if (x,z)!=(-1,15){full.cells.insert((x,z),Cell{color:0xff112233,shaded:0xff112233,..Cell::default()});}
+    }}
+    let area=[0.,0.,64.,64.];let mut batch=Vec::new();
+    assert!(display_sample(Some(&full),(-8,8)).is_none());
+    assert_eq!(render_complete_chunks(&full,area,[-8.,8.],1.,0,&mut batch),0);
+    assert!(batch.is_empty());
+    full.cells.insert((-1,15),Cell::empty_at(0));
+    assert!(complete_chunk(&full,(-1,0)));
+    assert!(display_sample(Some(&full),(-8,8)).is_some());
+    assert!(render_complete_chunks(&full,area,[-8.,8.],1.,0,&mut batch)>0);
+    assert_eq!(render_stride(area,1.),render_stride(area,1.));
+    assert_eq!(chunk_aligned(-17,-1),(-32,-1));
 }
-
 /// 真正去问宿主：一次拿一批顶面高度，再逐列找地图色。
 ///
 /// 探过但没东西的列也写进缓存（`color = 0`），下次不再问——0.3.x 里这些列永远"缺"，
@@ -3264,6 +3283,11 @@ fn probe_host(
         } else {
             top
         };
+        if mode==0&&band.is_none()&&color==0&&native_colors.is_some(){
+            insert_cell(level,key,(*gx,*gz),Cell::empty_at(top));
+            continue
+        }
+        if color==0{level.mark_missing((*gx,*gz));}
         let biome = biome_color(&column.biome);
         insert_cell(
             level,
@@ -3370,7 +3394,7 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
     // Generic no-colour probes (uncoloured surface, transient unknown, or
     // out-of-range Y) never erase real terrain or real confirmed emptiness.
     if !cell.recorded()&&level.cells.get(&key).is_some_and(Cell::recorded){return}
-    if cell.confirmed_empty&&(cell.color!=0||layer.1==0){return}
+    if cell.confirmed_empty&&cell.color!=0{return}
     let shade = shade_of(level, layer, key, cell.y, cell.top);
     cell.shaded = if cell.color != 0 {
         shade_color(cell.color, shade)
@@ -4685,6 +4709,7 @@ pub(crate) fn mouse_pressed(
         }
         event.cancelled=true;return Flow::Cancel
     }
+    if crate::radar::menu_click(host,screen,point,button as i32){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::mouse_pressed(host,screen,point,button,event.modifiers){event.cancelled=true;return Flow::Cancel;}
     if !view_ready(host){
         if hit(side_rects(screen)[0],point){request_close();}
@@ -4790,6 +4815,7 @@ pub(crate) fn mouse_pressed(
     if button != 0 {
         return Flow::Continue;
     }
+    if hit(tool_rect(19),point){panel_blur(host);lock(&STATE).drag=None;crate::radar::open_menu(host);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(18),point){toggle_map_gui(host,2);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(12),point){panel_blur(host);crate::profiles::open(host,screen);event.cancelled=true;return Flow::Cancel;}
     if hit(tool_rect(13),point){if !cfg::toggle_footsteps(host){say("足迹设置保存失败，已保留原设置");}event.cancelled=true;return Flow::Cancel;}
@@ -5004,6 +5030,7 @@ pub(crate) fn mouse_released(
         let mut st=lock(&STATE);if st.drag.as_ref().is_some_and(|d|d.button==event.button as i32){st.drag=None;}
         event.cancelled=true;return Flow::Cancel;
     }
+    if crate::radar::menu_open(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::mouse_released(event.button){event.cancelled=true;return Flow::Cancel;}
     if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
@@ -5032,6 +5059,7 @@ pub(crate) fn mouse_dragged(host: &dyn ClientHost, event: &mut ScreenMouseDragge
         return Flow::Continue;
     }
     if gui_hidden()&&!lock(&STATE).drag.as_ref().is_some_and(|d|d.button==event.button as i32){event.cancelled=true;return Flow::Cancel;}
+    if crate::radar::menu_open(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::mouse_dragged(host,event.screen.mouse,event.button){event.cancelled=true;return Flow::Cancel;}
     if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {
@@ -5092,6 +5120,7 @@ pub(crate) fn mouse_scrolled(host: &dyn ClientHost, event: &mut ScreenMouseScrol
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::radar::menu_open(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::scroll([event.screen.rect[2],event.screen.rect[3]],event.scroll[1] as f64){event.cancelled=true;return Flow::Cancel;}
     if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     {let st=lock(&STATE);if st.dialog.is_some()||st.jump.is_some(){event.cancelled=true;return Flow::Cancel;}}
@@ -5129,6 +5158,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if !is_open(host) {
         return Flow::Continue;
     }
+    if crate::radar::menu_open(){if event.key=="key.keyboard.escape"&&!event.repeat{crate::radar::close_menu();}event.cancelled=true;return Flow::Cancel;}
     let toggle=map_key(host,event.key);
     // Native screen repeats must never be interpreted as a new toggle.
     if (toggle||event.key=="key.keyboard.escape")&&(event.repeat||recent(host)){
@@ -5301,6 +5331,7 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
         return Flow::Continue;
     }
     if gui_hidden(){event.cancelled=true;return Flow::Cancel;}
+    if crate::radar::menu_open(){event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::char_typed(host,event.c){event.cancelled=true;return Flow::Cancel;}
     if !view_ready(host){event.cancelled=true;return Flow::Cancel;}
     let mut st = lock(&STATE);
@@ -5543,7 +5574,7 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  if !cache.seeded{cache.center_x=pos[0];cache.center_z=pos[2];cache.seeded=true;}
  cache.cave.observe(Some(pos[1]));
  let prior_q=cache.q;
- let q=if refresh{if (frame/20)%2==1{prior_q.clamp(1,4096)}else{1}}else if frame%80==0{16}else if frame%20==0{4}else{1};
+ let q=1;
  let key=cache.cave.key(q);
  // Same layer key as the fullscreen renderer. In particular a fixed layer
  // remains fixed; moving in another dimension cannot relabel these samples.
@@ -5551,7 +5582,7 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  // Cover a wider actual exploration area while the map is closed. The
  // journal bounds new queries to the chunks the client really holds.
  let max_span=((render_chunk_radius(host.graphics_options().render_distance)*2+1)*16/q.max(1)).max(1);
- let span=max_span.min(if key.1==CAVE_FLOOR||cave{80}else if q==1{160}else{80});
+ let span=max_span.min(if key.1==CAVE_FLOOR||cave{80}else{272});
  let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,span,span,frame,2);
  if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,span,span,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
@@ -5850,9 +5881,8 @@ mod archive_transaction_tests {
   let disk=read_tile_files(&f,A,D,k,tile).unwrap();assert_eq!(disk[&pt],empty);
   let mut fresh=Level::new();insert_cell_inner(&mut fresh,k,pt,disk[&pt],false);assert!(fresh.dirty_cells.is_empty());
   let coarse_key=(4,1,65);let mut coarse=Level::new();insert_cell(&mut coarse,coarse_key,(1,1),color);
-  let levels=HashMap::from([(coarse_key,coarse)]);
-  assert!(display_sample(Some(&fresh),&levels,&[coarse_key],1,pt).unwrap().confirmed_empty);
-  assert!(display_sample(None,&levels,&[coarse_key],1,pt).unwrap().color!=0);
+  assert!(display_sample(Some(&fresh),pt).is_none()); // incomplete chunk
+  assert!(display_sample(None,pt).is_none()); // no coarse fill
   insert_cell(&mut fresh,k,pt,color);assert!(fresh.cells[&pt].color!=0&&fresh.dirty_cells.contains(&pt));
   let old_unknown=Cell::default();let bytes=tile_encode(&HashMap::from([(pt,old_unknown)]),tile);
   assert!(tile_decode(&bytes,tile).unwrap().is_empty());

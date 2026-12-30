@@ -88,6 +88,11 @@ static CFG: Mutex<Cfg> = Mutex::new(Cfg {
 });
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn set_mobs(host:&dyn ClientHost,enabled:bool)->bool{
+    host.set_setting(MOD_ID,"mobs",if enabled{"true"}else{"false"});
+    if host.setting_bool("mobs")!=Some(enabled){return false}
+    lock(&CFG).mobs=enabled;true
+}
 pub(crate) fn toggle_footsteps(host:&dyn ClientHost)->bool{
     let enabled=!lock(&CFG).footsteps;
     // Host::set_setting takes &self; the touchscreen can persist the

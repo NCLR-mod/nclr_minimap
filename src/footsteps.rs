@@ -2,12 +2,13 @@
 //! independent bounded local implementation: real player positions only,
 //! no terrain reads, network traffic, camera-derived route, or disk history.
 use mod_api::{ClientHost,DrawContext,GuiDraw};
-use std::{collections::{HashSet,VecDeque},sync::{LazyLock,Mutex}};
+use mod_api::client::hud_layout::GuiVertex;
+use std::{collections::VecDeque,sync::{LazyLock,Mutex}};
 const LIFE_MS:u64=300_000;
 const MAX_POINTS:usize=512;
 const MAX_VISIBLE:usize=256;
 const MIN_STEP2:f64=1.0;
-#[derive(Clone,Debug)]struct Point{dim:String,pos:[f64;3],at:u64}
+#[derive(Clone,Debug)]struct Point{dim:String,pos:[f64;3],at:u64,break_before:bool}
 #[derive(Default)]struct History{archive:String,player:u128,points:VecDeque<Point>,last_clock:u64,paused:bool}
 impl History{
  fn clear(&mut self){*self=Self::default();}
@@ -15,13 +16,15 @@ impl History{
  fn observe(&mut self,archive:&str,player:u128,dim:&str,pos:[f64;3],now:u64)->bool{
   if archive.is_empty()||dim.is_empty()||!pos.iter().all(|x|x.is_finite()&&x.abs()<=30_001_000.){self.paused=true;return false}
   if self.archive!=archive||self.player!=player||now<self.last_clock{self.clear();self.archive=archive.to_owned();self.player=player;}
-  self.last_clock=now;self.paused=false;self.prune(now);
+  let was_paused=self.paused;self.last_clock=now;self.paused=false;self.prune(now);
   // Stationary players and frame jitter do not build thousands of duplicate
   // points. An altitude change can be recorded even with the same X/Z.
   let same=self.points.back().is_some_and(|p|p.dim==dim&&
       (p.pos[0]-pos[0]).powi(2)+(p.pos[2]-pos[2]).powi(2)<MIN_STEP2&&(p.pos[1]-pos[1]).abs()<3.);
-  if same{return false}
-  self.points.push_back(Point{dim:dim.into(),pos,at:now});
+  if same&&!was_paused{return false}
+  let break_before=was_paused||self.points.back().is_none_or(|p|p.dim!=dim||
+    (p.pos[0]-pos[0]).powi(2)+(p.pos[2]-pos[2]).powi(2)+(p.pos[1]-pos[1]).powi(2)>32.*32.);
+  self.points.push_back(Point{dim:dim.into(),pos,at:now,break_before});
   while self.points.len()>MAX_POINTS{self.points.pop_front();}
   true
  }
@@ -47,37 +50,35 @@ fn matches_layer(mode:u8,y:i32,pos:[f64;3])->bool{
  let feet=pos[1].floor()as i32;
  match mode{0=>true,1=>feet.abs_diff(y)<=2,2=>{let floor=feet.saturating_sub(1);(y.saturating_sub(12)..=y.saturating_add(3)).contains(&floor)},_=>false}
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Dot{x:i32,y:i32,alpha:u32}
-fn dots(history:&History,archive:&str,dim:&str,layer:(u8,i32),now:u64,rect:[f32;4],circle:Option<([f32;2],f32)>,project:impl Fn([f64;3])->[f32;2])->Vec<Dot>{
- if history.paused||archive.is_empty()||history.archive!=archive{return vec![]}
- let [rx,ry,w,h]=rect;if ![rx,ry,w,h].into_iter().all(f32::is_finite)||w<4.||h<4.{return vec![]}
- let mut used=HashSet::new();let mut out=Vec::new();
- // Newest point wins in each 3px cell, so zooming out does not produce
- // repeated overdraw. Actual sampled points only: no fictitious line
- // connects a teleport or dimension change.
- for p in history.points.iter().rev(){
-  if p.dim!=dim||now<p.at||now-p.at>=LIFE_MS||!matches_layer(layer.0,layer.1,p.pos){continue}
-  let [sx,sy]=project(p.pos);if !sx.is_finite()||!sy.is_finite(){continue}
-  let (x,y)=(sx.round()as i32,sy.round()as i32);let [px,py]=[x as f32,y as f32];
-  if px<rx+2.||py<ry+2.||px>rx+w-2.||py>ry+h-2.{continue}
-  if let Some(([cx,cy],r))=circle{if r<=2.||(px-cx).powi(2)+(py-cy).powi(2)>(r-2.).powi(2){continue}}
-  if !used.insert((x.div_euclid(3),y.div_euclid(3))){continue}
-  let age=now-p.at;let alpha=45+((LIFE_MS-age)*180/LIFE_MS)as u32;
-  out.push(Dot{x,y,alpha});
-  if out.len()>=MAX_VISIBLE{break}
+#[derive(Clone,Copy,Debug,PartialEq)]struct Segment{a:[f32;2],b:[f32;2]}
+fn clip(a:[f32;2],b:[f32;2],rect:[f32;4],circle:Option<([f32;2],f32)>)->Option<Segment>{
+ if !a.into_iter().chain(b).all(f32::is_finite){return None}
+ let [x,y,w,h]=rect;let margin=1.5;let d=[b[0]-a[0],b[1]-a[1]];let mut lo=0f32;let mut hi=1f32;
+ for (p,q) in [(-d[0],a[0]-x-margin),(d[0],x+w-margin-a[0]),(-d[1],a[1]-y-margin),(d[1],y+h-margin-a[1])]{
+  if p.abs()<1e-6{if q<0.{return None}}else{let t=q/p;if p<0.{lo=lo.max(t)}else{hi=hi.min(t)}if lo>hi{return None}}
  }
- out.reverse();out
+ if let Some((c,r))=circle{let r=r-margin;let f=[a[0]-c[0],a[1]-c[1]];let aa=d[0]*d[0]+d[1]*d[1];if r<=0.||aa<1e-6{return None}
+ let bb=2.*(f[0]*d[0]+f[1]*d[1]);let cc=f[0]*f[0]+f[1]*f[1]-r*r;let disc=bb*bb-4.*aa*cc;if disc<0.{return None}
+ lo=lo.max((-bb-disc.sqrt())/(2.*aa));hi=hi.min((-bb+disc.sqrt())/(2.*aa));if lo>hi{return None}
+ }
+ let a2=[a[0]+d[0]*lo,a[1]+d[1]*lo];let b2=[a[0]+d[0]*hi,a[1]+d[1]*hi];
+ (((a2[0]-b2[0]).powi(2)+(a2[1]-b2[1]).powi(2))>=0.0025).then_some(Segment{a:a2,b:b2})
+}
+fn segments(history:&History,archive:&str,dim:&str,layer:(u8,i32),now:u64,rect:[f32;4],circle:Option<([f32;2],f32)>,project:impl Fn([f64;3])->[f32;2])->Vec<Segment>{
+ if history.paused||archive.is_empty()||history.archive!=archive{return vec![]}
+ if !rect.into_iter().all(f32::is_finite)||rect[2]<4.||rect[3]<4.{return vec![]}
+ let mut out=Vec::new();for n in (1..history.points.len()).rev(){let a=&history.points[n-1];let b=&history.points[n];
+ if b.break_before||a.dim!=dim||b.dim!=dim||now<a.at||now<b.at||now-a.at>=LIFE_MS||!matches_layer(layer.0,layer.1,a.pos)||!matches_layer(layer.0,layer.1,b.pos){continue}
+ if let Some(s)=clip(project(a.pos),project(b.pos),rect,circle){out.push(s);if out.len()>=MAX_VISIBLE{break}}
+ }out.reverse();out
 }
 pub(crate) fn draw(draw:&mut dyn DrawContext,archive:&str,dim:&str,layer:(u8,i32),now:u64,rect:[f32;4],circle:Option<([f32;2],f32)>,project:impl Fn([f64;3])->[f32;2]){
- let points=dots(&lock(),archive,dim,layer,now,rect,circle,project);
- if points.is_empty(){return}
- let mut batch=Vec::with_capacity(points.len()*2);
- for d in points{
-  // A tiny dark outline remains legible on snow and light cave textures.
-  batch.push(GuiDraw::Fill{x0:d.x-1,y0:d.y-1,x1:d.x+2,y1:d.y+2,color:((d.alpha*2/3)<<24)|0x14212a});
-  batch.push(GuiDraw::Fill{x0:d.x,y0:d.y,x1:d.x+1,y1:d.y+1,color:(d.alpha<<24)|0x76e5ff});
- }
- let _=draw.gui_paint(&batch);
+ let segments=segments(&lock(),archive,dim,layer,now,rect,circle,project);if segments.is_empty(){return}
+ let mut triangles=Vec::with_capacity(segments.len()*2);
+ for s in segments{let dx=s.b[0]-s.a[0];let dy=s.b[1]-s.a[1];let len=(dx*dx+dy*dy).sqrt();let n=[-dy/len*0.85,dx/len*0.85];
+ let v=|p:[f32;2],sign:f32|GuiVertex{pos:[p[0]+sign*n[0],p[1]+sign*n[1]],argb:0xffffffff};
+ let [a,b,c,d]=[v(s.a,1.),v(s.a,-1.),v(s.b,-1.),v(s.b,1.)];triangles.push([a,b,c]);triangles.push([a,c,d]);}
+ let _=draw.gui_paint(&[GuiDraw::Triangles(triangles)]);
 }
 #[cfg(test)]mod tests{
  use super::*;
@@ -100,34 +101,19 @@ pub(crate) fn draw(draw:&mut dyn DrawContext,archive:&str,dim:&str,layer:(u8,i32
   h.observe("B",2,"d",[2.,64.,0.],t+20);assert_eq!(h.points.len(),1);
   h.observe("B",2,"d",[10.,64.,0.],3);assert_eq!(h.points.len(),1);
  }
- #[test]fn true_dimension_cave_and_render_clipping(){
-  let mut h=History::default();let now=1000;
-  h.observe("A",1,"over",[10.,64.,10.],0);
-  h.observe("A",1,"over",[10.5,64.,12.],100);
-  h.observe("A",1,"over",[20.,90.,20.],200);
-  h.observe("A",1,"over",[4.,64.,4.],300);
-  h.observe("A",1,"nether",[14.,64.,14.],400);
-  let rect=[0.,0.,40.,40.];let p=|pos:[f64;3]|[pos[0]as f32,pos[2]as f32];
-  let a=dots(&h,"A","over",(0,0),now,rect,None,p);assert_eq!(a.len(),4);
-  assert_eq!(dots(&h,"B","over",(0,0),now,rect,None,p).len(),0);
-  assert_eq!(dots(&h,"A","nether",(0,0),now,rect,None,p).len(),1);
-  assert_eq!(dots(&h,"A","over",(1,64),now,rect,None,p).len(),3);
-  assert_eq!(dots(&h,"A","over",(2,64),now,rect,Some(([20.,20.],12.)),p).len(),0);
-  h.paused=true;assert!(dots(&h,"A","over",(0,0),now,rect,None,p).is_empty());
+ #[test]fn continuous_white_path_and_clipping(){
+ let mut h=History::default();let p=|pos:[f64;3]|[pos[0] as f32,pos[2] as f32];
+ for i in 0..4{h.observe("A",1,"over",[10.+i as f64*4.,64.,10.],i*100);}
+ let all=segments(&h,"A","over",(0,0),500,[0.,0.,40.,40.],None,p);assert_eq!(all.len(),3);assert_eq!(all[0].b,all[1].a);
+ assert_eq!(segments(&h,"B","over",(0,0),500,[0.,0.,40.,40.],None,p).len(),0);
+ assert_eq!(segments(&h,"A","over",(1,90),500,[0.,0.,40.,40.],None,p).len(),0);
+ let clipped=clip([0.,20.],[40.,20.],[0.,0.,40.,40.],Some(([20.,20.],10.))).unwrap();assert_eq!(clipped.a,[11.5,20.]);assert_eq!(clipped.b,[28.5,20.]);
+ h.observe("A",1,"over",[1000.,64.,10.],600);
+ assert!(segments(&h,"A","over",(0,0),700,[100.,0.,100.,40.],None,p).is_empty());
+ h.observe("A",1,"nether",[12.,64.,10.],800);
+ assert!(segments(&h,"A","nether",(0,0),900,[0.,0.,40.,40.],None,p).is_empty());
+ h.paused=true;assert!(segments(&h,"A","over",(0,0),900,[0.,0.,40.,40.],None,p).is_empty());
  }
- #[test]fn no_interpolation_through_teleports_and_output_has_a_firm_cap(){
-  let mut h=History::default();h.observe("A",1,"d",[10.,64.,10.],0);h.observe("A",1,"d",[1000.,64.,10.],100);
-  let p=|pos:[f64;3]|[pos[0]as f32,pos[2]as f32];
-  assert!(dots(&h,"A","d",(0,0),100,[100.,0.,100.,40.],None,p).is_empty());
-  h.clear();
-  for n in 0..MAX_POINTS{h.observe("A",1,"d",[10.+(n%32)as f64*4.,64.,10.+(n/32)as f64*4.],n as u64*5);}
-  let a=dots(&h,"A","d",(0,0),MAX_POINTS as u64*5,[0.,0.,256.,128.],None,p);
-  assert_eq!(a.len(),MAX_VISIBLE);
- }
- #[test]fn zoomed_dots_deduplicate_newest_and_fade(){
-  let mut h=History::default();h.observe("A",1,"d",[1.,64.,1.],0);h.observe("A",1,"d",[100.,64.,1.],1000);
-  let out=dots(&h,"A","d",(0,0),1001,[0.,0.,100.,100.],None,|_|[10.,10.]);
-  assert_eq!(out.len(),1);assert!(out[0].alpha>=224);
-  let old=dots(&h,"A","d",(0,0),LIFE_MS,[0.,0.,100.,100.],None,|_|[10.,10.]);assert_eq!(old.len(),1);assert!(old[0].alpha<50);
- }
+ #[test]fn bounded_segments(){let mut h=History::default();for i in 0..MAX_POINTS{h.observe("A",1,"d",[i as f64*2.,64.,10.],i as u64*5);}
+ let p=|pos:[f64;3]|[pos[0] as f32,pos[2] as f32];let a=segments(&h,"A","d",(0,0),3000,[0.,0.,2000.,40.],None,p);assert_eq!(a.len(),MAX_VISIBLE);}
 }
