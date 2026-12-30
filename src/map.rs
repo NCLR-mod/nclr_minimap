@@ -48,7 +48,7 @@ use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
     BlockState, BlockStates, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
-    HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
 };
@@ -698,6 +698,35 @@ static CLOSE: AtomicBool = AtomicBool::new(false);
 /// 一戳角落地图就崩。屏幕栈不能在输入分发的中途换（引擎那边正拿着原来的 `Screen::Playing`
 /// 往下走），跟关闭那条一样，必须回到 tick 里做。M 键那条一直是 tick 里开的，所以没出问题。
 static OPEN: AtomicBool = AtomicBool::new(false);
+static OPEN_KEY_LATCH: AtomicBool=AtomicBool::new(false);
+static LAST_TRANSITION:Mutex<Option<u64>>=Mutex::new(None);
+const TRANSITION_GUARD_MS:u64=200;
+fn recent_transition(now:u64,then:Option<u64>)->bool{
+    then.is_some_and(|t|now>=t&&now-t<TRANSITION_GUARD_MS)
+}
+fn recent(host:&dyn ClientHost)->bool{recent_transition(host.millis(),*lock(&LAST_TRANSITION))}
+fn map_key(host:&dyn ClientHost,key:&str)->bool{
+    host.mod_key(cfg::MOD_ID,"open_map").map_or(key=="key.keyboard.m",|(name,_)|name==key)
+}
+fn open_key_edge(latched:bool,held:bool,clicked:bool)->(bool,bool){
+    if clicked { (true,!latched) }
+    else if !held {(false,false)}else{(latched,false)}
+}
+pub(crate) fn poll_open_mapping(host:&mut dyn ClientHost){
+    if !host.playing()||is_open(host){return}
+    let mut clicked=false;
+    // Clicks can accumulate from repeat. Drain a bounded number, coalesced
+    // to one deliberate press, and never use clicks to close an open screen.
+    for _ in 0..32 {if !host.consume_click(cfg::MOD_ID,"open_map"){break}clicked=true;}
+    let held=host.is_down(cfg::MOD_ID,"open_map");
+    let (latched,want)=open_key_edge(OPEN_KEY_LATCH.load(Ordering::Relaxed),held,clicked);
+    OPEN_KEY_LATCH.store(latched,Ordering::Relaxed);
+    if want&&!recent(host){open(host);}
+}
+pub(crate) fn key_released(host:&dyn ClientHost,event:&mut ScreenKeyReleasedPreEvent<'_>)->Flow{
+    if is_open(host)&&map_key(host,event.key){OPEN_KEY_LATCH.store(false,Ordering::Relaxed);}
+    Flow::Continue
+}
 // 0 ordinary controls; 1 original F1 clean screenshot; 2 touch-only
 // variant with one visibly available restore button. Not a saved setting.
 static GUI_HIDDEN: AtomicU8 = AtomicU8::new(0);
@@ -753,10 +782,12 @@ pub(crate) fn request_open() {
 
 /// 打开：默认停在 Player 页（跟随玩家），清掉菜单和对话框。
 pub(crate) fn open(host: &mut dyn ClientHost) {
+    if is_open(host)||!host.playing()||recent(host){return}
     GUI_HIDDEN.store(0,Ordering::Relaxed);
     if !host.mod_screen_open(MAP_SCREEN) {
         return;
     }
+    *lock(&LAST_TRANSITION)=Some(host.millis());
     if !ensure_world(host){return}
     panel_reset(host);
     let camera = host.camera();
@@ -802,6 +833,9 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
         open(host);
     }
     if CLOSE.swap(false, Ordering::Relaxed) {
+        OPEN.store(false,Ordering::Relaxed);
+        if !is_open(host){return}
+        *lock(&LAST_TRANSITION)=Some(host.millis());
         crate::profiles::close(host);
         let _=checkpoint_active(host);
         panel_reset(host);
@@ -1840,7 +1874,7 @@ fn finish_recovery(host:&dyn ClientHost){
     if ok{st.recovering=false;st.dirty=false;}
 }
 // Called by lifecycle hooks even if the full-screen map was never opened.
-pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){cancel_world_actions();cancel_jump(&mut lock(&STATE),host);let _=checkpoint_active(host);}
+pub(crate) fn checkpoint_lifecycle(host:&dyn ClientHost){OPEN.store(false,Ordering::Relaxed);CLOSE.store(false,Ordering::Relaxed);OPEN_KEY_LATCH.store(false,Ordering::Relaxed);*lock(&LAST_TRANSITION)=None;cancel_world_actions();cancel_jump(&mut lock(&STATE),host);let _=checkpoint_active(host);}
 pub(crate) fn checkpoint_for_profile(host:&dyn ClientHost)->bool{export::cancel();checkpoint_active(host)}
 
 pub(crate) fn confirmed_archive(host:&dyn ClientHost)->Option<String>{
@@ -4486,6 +4520,7 @@ pub(crate) fn mouse_pressed(
     if !is_open(host) {
         return Flow::Continue;
     }
+    if recent(host){event.cancelled=true;return Flow::Cancel}
     let screen = [event.screen.rect[2], event.screen.rect[3]];
     *lock(&LAST_SCREEN) = screen;
     let point = event.screen.mouse;
@@ -4812,6 +4847,7 @@ pub(crate) fn mouse_released(
     if !is_open(host) {
         return Flow::Continue;
     }
+    if recent(host){event.cancelled=true;return Flow::Cancel}
     if gui_hidden(){
         let mut st=lock(&STATE);if st.drag.as_ref().is_some_and(|d|d.button==event.button as i32){st.drag=None;}
         event.cancelled=true;return Flow::Cancel;
@@ -4941,10 +4977,15 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
     if !is_open(host) {
         return Flow::Continue;
     }
-    if event.key=="key.keyboard.f1"{if world_ready(host){toggle_map_gui(host,1);}event.cancelled=true;return Flow::Cancel;}
-    if gui_hidden()&&!hidden_key_allowed(event.key){event.cancelled=true;return Flow::Cancel;}
+    let toggle=map_key(host,event.key);
+    // Native screen repeats must never be interpreted as a new toggle.
+    if (toggle||event.key=="key.keyboard.escape")&&(event.repeat||recent(host)){
+        event.cancelled=true;return Flow::Cancel
+    }
+    if event.key=="key.keyboard.f1"{if !event.repeat&&world_ready(host){toggle_map_gui(host,1);}event.cancelled=true;return Flow::Cancel;}
+    if gui_hidden()&&!hidden_key_allowed(event.key)&&!toggle{event.cancelled=true;return Flow::Cancel;}
     if crate::profiles::key(host,event.key,event.modifiers){event.cancelled=true;return Flow::Cancel;}
-    if !world_ready(host){if event.key=="key.keyboard.escape"||event.key=="key.keyboard.m"{request_close();}event.cancelled=true;return Flow::Cancel;}
+    if !world_ready(host){if event.key=="key.keyboard.escape"||toggle{request_close();}event.cancelled=true;return Flow::Cancel;}
     // 对话框：Esc 取消，别的交给输入框（Enter 提交、Backspace 删字、Ctrl+V 粘贴）。
     {
         let mut st = lock(&STATE);
@@ -4995,7 +5036,7 @@ pub(crate) fn key_pressed(host: &dyn ClientHost, event: &mut ScreenKeyPressedPre
                 st.chunk_armed=false;st.chunk_selection=None;st.drag=None;
                 if st.menu.as_ref().is_some_and(|m|m.chunk_range.is_some()){st.menu=None;}
             }
-            "key.keyboard.escape" | "key.keyboard.m" => request_close(),
+            key if key=="key.keyboard.escape"||toggle => {if toggle{OPEN_KEY_LATCH.store(true,Ordering::Relaxed);}request_close();},
             "key.keyboard.n" => {
                 drop(st);
                 if let Some(camera) = host.camera() {
@@ -5737,4 +5778,15 @@ fn xaero_clean_map_f1_uses_full_area_and_blocks_hidden_edit_controls(){
     let r=reveal_rect(screen);assert!(r[0]>=0.&&r[0]+r[2]<=screen[0]&&r[1]+r[3]<=screen[1]);
     for k in ["key.keyboard.escape","key.keyboard.m","key.keyboard.p","key.keyboard.w","key.keyboard.minus"]{assert!(hidden_key_allowed(k))}
     for k in ["key.keyboard.delete","key.keyboard.k","key.keyboard.n","key.keyboard.l","key.keyboard.tab","key.keyboard.h"]{assert!(!hidden_key_allowed(k))}
+}
+
+#[test]fn world_map_key_repeat_and_transition_guard(){
+    assert_eq!(open_key_edge(false,true,true),(true,true));
+    assert_eq!(open_key_edge(true,true,true),(true,false));
+    assert_eq!(open_key_edge(true,true,false),(true,false));
+    assert_eq!(open_key_edge(true,false,false),(false,false));
+    assert_eq!(open_key_edge(false,false,true),(true,true));
+    assert!(recent_transition(110,Some(100)));
+    assert!(!recent_transition(300,Some(100)));
+    assert!(!recent_transition(0,Some(100)));
 }

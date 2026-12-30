@@ -609,10 +609,7 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
     let (x, y) = origin(screen, corner_of(cfg.corner), size);
     let px = event.point[0] * screen[0];
     let py = event.point[1] * screen[1];
-    let inside = px >= x - 8.0
-        && py >= y - 8.0
-        && px <= x + size + 8.0
-        && py <= y + size + 8.0;
+    let inside = px >= x && py >= y && px <= x + size && py <= y + size;
 
     match event.phase {
         0 => {
@@ -684,9 +681,11 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
 
             let mut press = lock(&PRESS);
             let Some(state) = press.as_mut() else {
+                if lock(&FINGERS).iter().any(|(id,_,_)|*id==event.id){event.cancelled=true;return Flow::Cancel}
                 return Flow::Continue;
             };
             if state.id != event.id {
+                if lock(&FINGERS).iter().any(|(id,_,_)|*id==event.id){event.cancelled=true;return Flow::Cancel}
                 return Flow::Continue;
             }
 
@@ -703,7 +702,7 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
             Flow::Cancel
         }
         2 | 3 => {
-            let was_pinch = {
+            let (was_pinch,owned) = {
                 let mut pinch = lock(&PINCH);
                 let mine = pinch
                     .as_ref()
@@ -711,12 +710,15 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
                 if mine {
                     *pinch = None;
                 }
-                lock(&FINGERS).retain(|(id, _, _)| *id != event.id);
-                mine
+                let mut fingers=lock(&FINGERS);
+                let owned=fingers.iter().any(|(id,_,_)|*id==event.id);
+                fingers.retain(|(id, _, _)| *id != event.id);
+                (mine,owned)
             };
 
             if was_pinch {
-                reset_gestures();
+                // Remaining pinch fingers remain owned until their own up.
+                *lock(&PRESS)=None;*lock(&DRAG_CORNER)=None;
                 if event.phase == 2 {
                     save_layout(host);
                 }
@@ -724,19 +726,16 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
                 return Flow::Cancel;
             }
 
-            let state = lock(&PRESS).take();
-            let Some(state) = state else {
-                *lock(&DRAG_CORNER) = None;
-                return if inside {
-                    event.cancelled = true;
-                    Flow::Cancel
-                } else {
-                    Flow::Continue
-                };
+            // Never take another control's release or drop another finger's
+            // captured press. A finger starting outside the map stays native.
+            let state={
+                let mut guard=lock(&PRESS);
+                if guard.as_ref().is_some_and(|p|p.id==event.id){guard.take()}else{None}
             };
-            if state.id != event.id {
-                return Flow::Continue;
-            }
+            let Some(state)=state else{
+                if owned{event.cancelled=true;return Flow::Cancel}
+                return Flow::Continue
+            };
 
             if state.moved {
                 let target = corner_at(screen, px, py);

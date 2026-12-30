@@ -21,7 +21,7 @@ mod waypoint_coords;
 use mod_api::{
     ClientHost, ClientTickPreEvent, ClientLevelUnloadEvent, ClientStoppingEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext,
     KeyRegistration, Minimap, MinimapEvent, Registrar, RegistrationContext, RenderGuiPostEvent, ScreenCharTypedPreEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
     SettingChangedEvent, SubmitCustomGeometryEvent, TouchInputEvent,
 };
@@ -68,13 +68,7 @@ impl Hooks for MinimapMod {
         }
         // 0.10.0：角落地形交给引擎 minimap hook，不再由模组逐列采样。
         // M 键走注册的按键映射：键位可以在「控制」里改，也不会和输入框抢。
-        if host.consume_click(cfg::MOD_ID, "open_map") {
-            if map::is_open(host) {
-                map::request_close();
-            } else {
-                map::open(host);
-            }
-        }
+        map::poll_open_mapping(host);
         // 0.6.5：每 10 tick 扫一次附近实体（`level.all_entities` + 每个实体问一次坐标/类型）
         // 这一块整个停掉了。它是这个模组里唯一持续问宿主要大量数据的地方，
         // 也是"只装这一个模组、连大地图都不开、玩一分钟左右就整包被杀"时唯一还能怀疑的常驻开销。
@@ -152,6 +146,10 @@ impl Hooks for MinimapMod {
         event: &mut ScreenKeyPressedPreEvent<'_>,
     ) -> Flow {
         map::key_pressed(host, event)
+    }
+
+    fn screen_key_released_pre(&self,host:&dyn ClientHost,event:&mut ScreenKeyReleasedPreEvent<'_>)->Flow {
+        map::key_released(host,event)
     }
 
     fn screen_mouse_button_pressed_pre(

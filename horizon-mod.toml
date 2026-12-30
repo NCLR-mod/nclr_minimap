@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.7"
-description = "0.27.7：真实空切片及洞穴列清除旧色，存档与PNG同步。"
+version = "0.27.8"
+description = "0.27.8：修复世界地图重复开关与触屏输入归属，保留原存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "3d845b356d747891a1c22f8ddef94bbdd2119ebeed4fa29529e3fda008f6f48a1387213178894274e3c0242bcbef5665240370d6472a1be891a61281a31985b5"
+sha512 = "72ad6d611c6fb4ac9b6a685aacf38d629ff19b23260c22d4b3b4ac65cc6d8976cbd24f705d57e65c0e6138757fdf75ebc4bbf6ac208654dcc606d3bd6f7a72f4"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
