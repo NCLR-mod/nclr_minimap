@@ -121,7 +121,8 @@ const MAX_LAYER_Y: i32 = 320;
 /// 0.7.1：3.6 万 → 15 万。3.6 万时一格是 6 GUI 像素，15 万时一格 3 像素，
 /// 一屏铺 398×278 ≈ 11 万格，同样的覆盖范围里地形细节再翻一倍（0.6.x 的四倍）。
 /// 填充仍然按 SCAN_MS 分批走，一帧只花十几毫秒，铺满大约十秒。
-const MAX_CELLS: f32 = 150_000.0;
+const MAX_CELLS: f32 = 48_000.0;
+const MAX_LIVE_CHUNK_RADIUS:i32=8;
 /// 一个 GUI 像素盖几个方块。0.12.0 起滚轮 / ± 按钮 / 键盘可自由缩放。
 const DEFAULT_SCALE: f64 = 1.0;
 /// 世界地图缩放范围：越小越近，越大越远（和 Xaero 一样可缩很远）。
@@ -222,12 +223,13 @@ impl Cell {
 }
 
 #[derive(Clone)]
-struct Marker {
-    x: f64,
-    z: f64,
-    color: u32,
+pub(crate) struct Marker {
+    pub(crate) x: f64,
+    pub(crate) z: f64,
+    pub(crate) color: u32,
+    pub(crate) icon:Option<crate::radar::Icon>,
     /// 0 敌对 / 1 玩家 / 2 被动 / 3 掉落物 / 4 死亡点。
-    kind: u8,
+    pub(crate) kind: u8,
     /// 0.14.0：悬停显示的名称（玩家 / 僵尸 / 掉落物 / 死亡点…）。
     label: String,
 }
@@ -260,6 +262,7 @@ struct Level {
     built_step: f64,
     built_q: i32,
     built_roster:u64,
+    built_limit:Option<(i32,i32,i32)>,
     built_ms:u64,
     /// 探过但区块还没加载的网格点：隔一阵再试。
     missing: HashSet<(i32, i32)>,
@@ -289,6 +292,7 @@ impl Level {
             built_step: 0.0,
             built_q: -1,
             built_roster:u64::MAX,
+            built_limit:None,
             built_ms:0,
             missing: HashSet::new(),
             missing_queue: VecDeque::new(),
@@ -637,6 +641,8 @@ struct Maps {
     chunk_armed: bool,
     frames: u64,
     markers: Vec<Marker>,
+    marker_dim:String,
+    marker_at:u64,
     menu: Option<Menu>,
     dialog: Option<Dialog>,
     jump: Option<JumpDialog>,
@@ -690,6 +696,8 @@ static STATE: LazyLock<Mutex<Maps>> = LazyLock::new(|| {
         chunk_armed:false,
         frames: 0,
         markers: Vec::new(),
+        marker_dim:String::new(),
+        marker_at:0,
         menu: None,
         dialog: None,
         jump: None,
@@ -903,94 +911,36 @@ pub(crate) fn poll_close(host: &mut dyn ClientHost) {
     }
 }
 
-/// 每 10 tick 刷一次地图上的生物 / 玩家 / 掉落物 / 死亡点。
+/// One bounded native nearby snapshot rather than all-entities + per-entity
+/// position reads. Never persist live entities in terrain archives.
 pub(crate) fn scan_markers(host: &dyn ClientHost) {
-    let mut markers = Vec::new();
-    let cfg = cfg::cfg();
-    if cfg.mobs
-        && let Some(player) = host.local_player()
-        && let Some(level) = player.level(host)
-        && let Some(entities) = level.all_entities(host)
-    {
-        for entity in entities {
-            if markers.len() >= MARKER_SCAN_CAP {
-                break;
-            }
-            let Some(pos) = entity.position(host) else {
-                continue;
-            };
-            let id = entity
-                .kind(host)
-                .map(|kind| kind.id(host))
-                .unwrap_or_default();
-            if id.contains("arrow")
-                || id.contains("experience")
-                || id.contains("area_effect")
-                || id.contains("marker")
-                || id.contains("painting")
-                || id.contains("dragon_part")
-                || id.contains("armor_stand")
-                || id.eq_ignore_ascii_case("minecraft:block_display")
-                || id.eq_ignore_ascii_case("minecraft:item_display")
-            {
-                continue;
-            }
-            let (color, kind, label) = if id == "minecraft:player" {
-                (0xFF_FF_D7_00, 1u8, "玩家".to_string())
-            } else if id.contains("item") {
-                (0xFF_66_CC_FF, 3u8, "掉落物".to_string())
-            } else if id.contains("zombie")
-                || id.contains("skeleton")
-                || id.contains("creeper")
-                || id.contains("spider")
-                || id.contains("witch")
-                || id.contains("enderman")
-                || id.contains("phantom")
-                || id.contains("pillager")
-                || id.contains("blaze")
-                || id.contains("slime")
-                || id.contains("guardian")
-                || id.contains("ghast")
-                || id.contains("hoglin")
-                || id.contains("piglin")
-                || id.contains("wither")
-                || id.contains("drowned")
-                || id.contains("ravager")
-                || id.contains("evoker")
-                || id.contains("vindicator")
-                || id.contains("vex")
-                || id.contains("shulker")
-                || id.contains("magma")
-                || id.contains("endermite")
-                || id.contains("silverfish")
-            {
-                (0xFF_FF_55_55, 0u8, pretty_entity(&id))
-            } else {
-                (0xFF_55_FF_55, 2u8, pretty_entity(&id))
-            };
-            markers.push(Marker {
-                x: pos[0],
-                z: pos[2],
-                color,
-                kind,
-                label,
-            });
+    let cfg=cfg::cfg();
+    let Some(camera)=host.camera()else{return};
+    let Some(player)=host.local_player()else{return};
+    let Some(level)=player.level(host)else{return};
+    if level.dimension().id(host).as_deref()!=Some(camera.dimension.as_str()){return}
+    let dim=camera.dimension.clone();let mut markers=Vec::new();let mut texture_budget=2;
+    let radius=if is_open(host){128.0}else{(cfg::zoom_of(cfg) as f64*92.).clamp(32.,128.)};
+    if cfg.mobs{
+        for nearby in host.client_entities_in_range(level,camera.position,radius,128){
+            if markers.len()>=64||host.hook_budget_remaining().is_some_and(|ms|ms<25){break}
+            if nearby.position.iter().any(|x|!x.is_finite()){continue}
+            let id=nearby.kind;
+            let Some(kind)=crate::radar::group(host,nearby.id,&id)else{continue};
+            let color=match kind{0=>0xffFF5555,1=>0xffFFD700,3=>0xff66CCFF,_=>0xff55FF55};
+            let icon=if kind==3{None}else{crate::radar::mob_icon(host,&id,&mut texture_budget)};
+            let label=if kind==1{"玩家".to_string()}else if kind==3{"掉落物".to_string()}else{pretty_entity(&id)};
+            markers.push(Marker{x:nearby.position[0],z:nearby.position[2],color,kind,label,icon});
         }
     }
-    if let Some(player) = host.local_player()
-        && let (Some(camera), Some(death)) = (host.camera(), player.last_death_location(host))
-        && death.dimension().to_string() == camera.dimension
-    {
-        let pos = death.pos();
-        markers.push(Marker {
-            x: pos.x as f64 + 0.5,
-            z: pos.z as f64 + 0.5,
-            color: 0xFF_FF_55_FF,
-            kind: 4,
-            label: "死亡点".to_string(),
-        });
+    if let Some(death)=player.last_death_location(host)&&death.dimension().to_string()==dim{
+        let pos=death.pos();
+        markers.push(Marker{x:pos.x as f64+0.5,z:pos.z as f64+0.5,color:0xffff55ff,kind:4,label:"死亡点".into(),icon:None});
     }
-    lock(&STATE).markers = markers;
+    let mut st=lock(&STATE);st.markers=markers;st.marker_dim=dim;st.marker_at=host.millis();
+}
+pub(crate) fn clear_radar(){
+    let mut st=lock(&STATE);st.markers.clear();st.marker_dim.clear();st.marker_at=0;drop(st);crate::radar::clear();
 }
 
 fn check_death_waypoint(host: &dyn ClientHost) {
@@ -1032,7 +982,7 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     if ticks % 40 == 0 {
         check_death_waypoint(host);
     }
-    if mobs && is_open(host) && ticks % 10 == 0 {
+    if mobs && cfg::cfg().map && ticks % 5 == 0 {
         scan_markers(host);
     }
     let cfg=cfg::cfg();
@@ -1974,7 +1924,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     if !checkpoint_active(host){return false}
     {
         let mut st=lock(&STATE);
-        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}if let Some(mut jump)=st.jump.take(){jump.widgets.set_focus(host,None);}st.drag=None;st.chunk_selection=None;st.chunk_armed=false;st.markers.clear();st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
+        st.caches.clear();st.dims.clear();st.tab=0;st.tab_page=0;st.selected=None;st.menu=None;st.info=None;if let Some(mut dialog)=st.dialog.take(){dialog.widgets.set_focus(host,None);}if let Some(mut jump)=st.jump.take(){jump.widgets.set_focus(host,None);}st.drag=None;st.chunk_selection=None;st.chunk_armed=false;st.markers.clear();st.marker_dim.clear();st.marker_at=0;st.last_death=None;st.current.clear();st.frames=0;st.terrain=Terrain::new();st.dirty=false;st.recovering=false;st.storage_blocked=false;st.save_error=false;st.flush_cursor=0;st.world_key=key.clone();
     }
     panel_reset(host);
     if key.is_empty(){return false}
@@ -2272,6 +2222,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // but cannot acquire new world pixels into the immutable checkpoint.
     let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available&&disk_ready {
         let player = host.local_player();
+        let player_pos=player.as_ref().and_then(|p|p.entity().position(host)).filter(|p|p.iter().all(|n|n.is_finite())).unwrap_or(cam);
         let level = player.as_ref().and_then(|player| player.level(host));
         match level {
             Some(level) if level.dimension().id(host).as_deref()==Some(view_dim.as_str()) => scan(
@@ -2279,9 +2230,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                 host,
                 &level,
                 layer_key,
-                cam[0],
-                cam[1],
-                cam[2],
+                player_pos[0],
+                player_pos[1],
+                player_pos[2],
                 roofed(&view_dim)&&cave.mode==0,
                 cx,
                 cz,
@@ -2303,12 +2254,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
     //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
-    let backdrop = if cave.mode == 0 {
-        0xB4_00_00_00
-    } else {
-        0xF2_0A_0C_10
-    };
-    draw.fill([0.0, 0.0, screen[0], screen[1]], backdrop);
+    draw.fill([0.0, 0.0, screen[0], screen[1]], 0xFF000000);
 
     // 3) 地形：一份批次缓存着，视野没变、缓存没长就原样再交一次；
     //    重排时把同一行的同色格合并成一条，矩形数能少一大半。
@@ -2607,7 +2553,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
             ));
         }
     }
-    if cfg.mobs && live {
+    if cfg.mobs && live && st.marker_dim==view_dim && host.millis().saturating_sub(st.marker_at)<1500 {
+        let mut heads=Vec::new();let mut occupied:Vec<[f32;2]>=Vec::new();
         let mut hovered: Option<(String, [f32; 2], u32)> = None;
         for marker in &st.markers {
             let sx = mx + ((marker.x - cx) / scale) as f32;
@@ -2629,6 +2576,9 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                     marker.color,
                 ));
             }
+            if let Some(icon)=marker.icon.as_ref()&&crate::radar::fits([sx,sy],area,false,5.)&&occupied.len()<48&&occupied.iter().all(|p|(p[0]-sx).abs()>8.||(p[1]-sy).abs()>8.){
+                crate::radar::push_icon(&mut heads,icon,[sx,sy],8,marker.color);occupied.push([sx,sy]);continue
+            }
             match marker.kind {
                 1 => {
                     // 其他玩家：金色菱形 + 白边（0.15.0 从 6px 缩到 5px）。
@@ -2646,6 +2596,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
                 _ => draw.fill([sx - 1.0, sy - 1.0, 2.0, 2.0], marker.color),
             }
         }
+        if !heads.is_empty(){let _=draw.gui_paint(&heads);}
         if let Some(bubble_hit) = hovered {
             bubbles.push(bubble_hit);
         }
@@ -2914,7 +2865,10 @@ fn scan(
     // as newly explored, and newly received chunks immediately become eligible.
     let now=host.millis();
     cache.roster.update(host,world,now);
-    let roster=cache.roster.loaded.clone();
+    let radius=render_chunk_radius(host.graphics_options().render_distance);
+    let player_chunk=((cam_x.floor()as i32).div_euclid(16),(cam_z.floor()as i32).div_euclid(16));
+    let scope=(player_chunk.0,player_chunk.1,radius);
+    let roster=allowed_chunks(cache.roster.loaded.as_deref(),player_chunk,radius);
     let roster_rev=cache.roster.revision;
     // 1) 必要时重排队列。
     // 洞穴带挪了高度：旧的"探空"结论作废（`shift_band` 顺手把探空的格子删掉）。
@@ -2945,15 +2899,15 @@ fn scan(
         // 0.8.2：手指拖地图时 `far` 几乎每帧都成立，而重排一次要按圈生成十几万个格子。
         // 拖动中只允许每 4 帧重排一次（缩放、换层这类 resized/reband 不受限），
         // 否则一秒钟会重排六十次，直接把 100 ms 的钩子预算撞穿（0.8.1 就是这样崩的）。
-        let roster_changed=level.built_roster!=roster_rev;
+        let roster_changed=level.built_roster!=roster_rev||level.built_limit!=Some(scope);
         let journal_repack=roster_changed&&(level.remaining()==0||now.saturating_sub(level.built_ms)>=250);
         let forced = resized || reband || journal_repack;
         let relaxed = far || (touched && level.remaining() == 0);
         let too_soon = dragging && frame.wrapping_sub(level.repack) < 4;
         if forced || (relaxed && !too_soon) {
             if roster_changed{level.clear_missing();}
-            rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame,roster.as_deref());
-            level.built_roster=roster_rev;
+            rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame,Some(&roster));
+            level.built_roster=roster_rev;level.built_limit=Some(scope);
             level.built_ms=now;
             true
         } else {
@@ -2964,7 +2918,7 @@ fn scan(
     if frame % RETRY_EVERY == 0 {
         if let Some(level)=cache.levels.get_mut(&key) {
             let mut retry=level.take_missing(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND});
-            if let Some(loaded)=roster.as_deref(){retry.retain(|&k|sample_loaded(k,q,loaded));}
+            retry.retain(|&k|sample_loaded(k,q,&roster));
             if !retry.is_empty(){probe_host(level,host,world,key,&retry,band);}
         }
     }
@@ -2972,7 +2926,7 @@ fn scan(
     // Other resolutions are a display fallback, never a new observation.
     let budget=if key.1==CAVE_FLOOR||cave{CAVE_SCAN_PER_FRAME}else if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
     let (ask,offsets,processed)=cache.levels.get_mut(&key).map_or_else(
-        ||(Vec::new(),Vec::new(),0),|level|plan_acquisition_live(level,budget,q,roster.as_deref()));
+        ||(Vec::new(),Vec::new(),0),|level|plan_acquisition_live(level,budget,q,Some(&roster)));
     // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
     //     0.6.0 是一次性把 448 列全交给 `client_surface_heights`，再逐列探三格，
     //     大范围加载时一帧就过 100ms（日志第 227 行）。现在每批 16 列、累计 8ms 就停手，
@@ -3006,6 +2960,24 @@ fn scan(
 #[cfg(test)]
 fn plan_acquisition(level:&mut Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize){
     plan_acquisition_live(level,budget,1,None)
+}
+fn render_chunk_radius(distance:i32)->i32{distance.clamp(1,MAX_LIVE_CHUNK_RADIUS)}
+fn allowed_chunks(resident:Option<&HashSet<(i32,i32)>>,center:(i32,i32),radius:i32)->HashSet<(i32,i32)>{
+    let radius=render_chunk_radius(radius);
+    let mut allowed=HashSet::with_capacity(((radius*2+1)*(radius*2+1))as usize);
+    for dz in -radius..=radius{for dx in -radius..=radius{
+        let (Some(x),Some(z))=(center.0.checked_add(dx),center.1.checked_add(dz))else{continue};
+        if resident.is_none_or(|r|r.contains(&(x,z))){allowed.insert((x,z));}
+    }}
+    allowed
+}
+#[test]fn render_distance_caps_actual_new_chunks_and_black_unknown(){
+    assert_eq!([render_chunk_radius(2),render_chunk_radius(8),render_chunk_radius(32)],[2,8,8]);
+    let resident=HashSet::from([(-10,3),(-2,3),(-1,3),(7,3)]);
+    assert_eq!(allowed_chunks(Some(&resident),(-2,3),2),HashSet::from([(-2,3),(-1,3)]));
+    assert_eq!(allowed_chunks(Some(&resident),(-2,3),32),HashSet::from([(-10,3),(-2,3),(-1,3)]));
+    assert_eq!(allowed_chunks(None,(-2,3),8).len(),289);
+    assert!(display_sample(None,&HashMap::new(),&[],1,(7,3)).is_none());
 }
 fn sample_loaded(k:(i32,i32),q:i32,loaded:&HashSet<(i32,i32)>)->bool{
     let x=i64::from(k.0)*i64::from(q);let z=i64::from(k.1)*i64::from(q);
@@ -5344,13 +5316,11 @@ pub(crate) fn char_typed(host: &dyn ClientHost, event: &mut ScreenCharTypedPreEv
     }
 }
 
-/// 地图上那批生物点（世界坐标 x/z + 颜色），小地图也要画一份。
-pub(crate) fn markers() -> Vec<(f64, f64, u32)> {
-    lock(&STATE)
-        .markers
-        .iter()
-        .map(|marker| (marker.x, marker.z, marker.color))
-        .collect()
+/// Live-only snapshot scoped to the actual current dimension.
+pub(crate) fn markers(host:&dyn ClientHost,dim:&str)->Vec<Marker>{
+    let st=lock(&STATE);
+    if st.marker_dim!=dim||host.millis().saturating_sub(st.marker_at)>=1500{return Vec::new()}
+    st.markers.clone()
 }
 
 // ── 色表与明暗 ───────────────────────────────────────────────────
@@ -5580,7 +5550,8 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  let cave=roofed(&dim)&&cache.cave.mode==0;
  // Cover a wider actual exploration area while the map is closed. The
  // journal bounds new queries to the chunks the client really holds.
- let span=if key.1==CAVE_FLOOR||cave{80}else if q==1{160}else{80};
+ let max_span=((render_chunk_radius(host.graphics_options().render_distance)*2+1)*16/q.max(1)).max(1);
+ let span=max_span.min(if key.1==CAVE_FLOOR||cave{80}else if q==1{160}else{80});
  let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,span,span,frame,2);
  if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,span,span,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
@@ -5955,7 +5926,7 @@ fn chunk_selection_geometry_is_negative_safe_bounded_and_scoped(){
 #[cfg(test)]
 #[test]fn actual_map_input_arms_right_drag_and_coordinate_jump(){
  let mut st=Maps{
-    caches:HashMap::new(),current:"minecraft:overworld".into(),tab:0,grid:false,selected:None,drag:None,chunk_selection:None,chunk_armed:false,frames:0,markers:Vec::new(),menu:None,dialog:None,jump:None,info:None,list_open:false,color_mode:0,slime:false,dims:Vec::new(),tab_page:0,dirty:false,recovering:false,storage_blocked:false,save_error:false,flush_cursor:0,world_key:"test-archive".into(),last_death:None,show_waypoints:true,lod_blocks:0.,lod_chunks:0,lod_age:0,notice:None,terrain:Terrain::new()
+    caches:HashMap::new(),current:"minecraft:overworld".into(),tab:0,grid:false,selected:None,drag:None,chunk_selection:None,chunk_armed:false,frames:0,markers:Vec::new(),marker_dim:String::new(),marker_at:0,menu:None,dialog:None,jump:None,info:None,list_open:false,color_mode:0,slime:false,dims:Vec::new(),tab_page:0,dirty:false,recovering:false,storage_blocked:false,save_error:false,flush_cursor:0,world_key:"test-archive".into(),last_death:None,show_waypoints:true,lod_blocks:0.,lod_chunks:0,lod_age:0,notice:None,terrain:Terrain::new()
  };
  let dim=st.current.clone();let mut cache=DimCache::for_dim(&dim);cache.center_x=-1.;cache.center_z=-1.;cache.scale=1.;cache.follow=true;st.caches.insert(dim.clone(),cache);
  let screen=[400.,240.];let area=map_rect(screen);let p=[area[2]*0.5,area[3]*0.5];

@@ -15,6 +15,7 @@ mod footsteps;
 mod hud;
 mod map;
 mod profiles;
+mod radar;
 mod waypoints;
 mod waypoint_coords;
 
@@ -69,16 +70,11 @@ impl Hooks for MinimapMod {
         // 0.10.0：角落地形交给引擎 minimap hook，不再由模组逐列采样。
         // M 键走注册的按键映射：键位可以在「控制」里改，也不会和输入框抢。
         map::poll_open_mapping(host);
-        // 0.6.5：每 10 tick 扫一次附近实体（`level.all_entities` + 每个实体问一次坐标/类型）
-        // 这一块整个停掉了。它是这个模组里唯一持续问宿主要大量数据的地方，
-        // 也是"只装这一个模组、连大地图都不开、玩一分钟左右就整包被杀"时唯一还能怀疑的常驻开销。
-        // 生物点跟着一起不画（`hud.rs` 里那段已经删掉），路点、传送、地图都不受影响。
-        // if cfg::ticks() % 10 == 0 {
-        //     map::scan_markers(host);
-        // }
+        // Radar uses one bounded native nearby snapshot from tick_scan.
     }
 
     fn client_level_unload(&self, host: &mut dyn ClientHost, _: &mut ClientLevelUnloadEvent<'_>) {
+        map::clear_radar();
         map::checkpoint_lifecycle(host);
         profiles::close(host);
         profiles::invalidate();
@@ -86,6 +82,7 @@ impl Hooks for MinimapMod {
         waypoints::clear_temporary();
     }
     fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
+        map::clear_radar();
         map::checkpoint_lifecycle(host);
         waypoint_coords::clear();
         footsteps::reset();

@@ -185,6 +185,24 @@ pub(crate) fn draw(host: &dyn ClientHost, draw_ctx: &mut dyn DrawContext) {
             });
         }
     }
+    // Use the same coordinate transform as native terrain and waypoints.
+    if cfg.mobs{
+        let mut heads=Vec::new();let mut occupied:Vec<[f32;2]>=Vec::new();
+        let icon_size=(size/18.).round().clamp(6.,10.) as i32;
+        for marker in map::markers(host,&camera.dimension){
+            if occupied.len()>=40{break}
+            let (tx,ty)=project_texel((marker.x-camera.position[0])/bpp,(marker.z-camera.position[2])/bpp,camera.yaw,cfg.rotate);
+            let point=[cx+(tx*hud_scale)as f32,cy+(ty*hud_scale)as f32];
+            if (point[0]-cx).abs()<5.&&(point[1]-cy).abs()<5.{continue}
+            let half=icon_size as f32/2.+2.;
+            if !crate::radar::fits(point,[x+3.,y+3.,size-6.,size-6.],round,half){continue}
+            if occupied.iter().any(|p|(p[0]-point[0]).abs()<icon_size as f32+1.&&(p[1]-point[1]).abs()<icon_size as f32+1.){continue}
+            if let Some(icon)=marker.icon.as_ref(){crate::radar::push_icon(&mut heads,icon,point,icon_size,marker.color);}
+            else{heads.push(GuiDraw::Fill{x0:point[0]as i32-1,y0:point[1]as i32-1,x1:point[0]as i32+2,y1:point[1]as i32+2,color:marker.color});}
+            occupied.push(point);
+        }
+        if !heads.is_empty(){let _=batch.gui_paint(&heads);}
+    }
     if cfg.waypoints {
         for point in waypoints::visible(host) {
             let dx = (point.pos[0] + 0.5 - camera.position[0]) / bpp;

@@ -221,8 +221,8 @@ pub(crate) fn register(r: &mut dyn Registrar) {
             .tooltip("关掉后路点只存不画：小地图和大地图上都不出现标记。"),
     );
     let _ = r.register_setting(
-        SettingSpec::toggle("mobs", "地图上显示生物和玩家（0.6.5 起停用）", true).tooltip(
-            "0.6.5 起不再每 10 tick 扫一遍附近实体，也不再画生物点：这是本模组唯一持续向宿主要大量数据的地方，先摘掉排查闪退。",
+        SettingSpec::toggle("mobs", "地图上显示生物头像和玩家", true).tooltip(
+            "使用原生附近实体快照，每 5 tick 限量刷新；常见生物显示原版贴图头像，玩家显示原版通用头像，未知类型保留彩色点。",
         ),
     );
     let _ = r.register_setting(

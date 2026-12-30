@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.11"
-description = "0.27.11：原生批量采集地图颜色，按真实已加载区块优先绘制新地形。"
+version = "0.27.12"
+description = "0.27.12：新地形渲染距离最多8区块，黑色未探索区域与生物头像雷达。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "1f1c55de88b3c31addb8f4217d4bf71e891840a88cee4d0e1ba2579f3aae5eed4102ab51ec9de08299b9301d83461e9f582e979f3888f5df22fcb6a696a13655"
+sha512 = "8b3e75dc69a9b4dbad0493cb6c166dccc665f82dcc0c7218ce6bcf73fadb24af8b4a4bd48503bb639adae39879eea3e8f296ea05cddc7cd930c595b31d287600"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
