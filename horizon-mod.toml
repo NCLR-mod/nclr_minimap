@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.15"
-description = "0.27.15：新采集范围最大4区块，历史地形使用缓存纹理并在客户端tick分批加载。"
+version = "0.27.16"
+description = "0.27.16：修复世界地图纹理未上传时全黑，完整区块立即软件回退，GPU缓存继续加速。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "cc7fa8e5ab05f4db2f7f306e450ce5f42a39567abf43ebad66f0e8574abd4c38ca70eeda094dd8d07d0975e8ef711a41b016f3b0e8fe1f07c5b3f0840935d419"
+sha512 = "6b3f4b6fecb5f14dc7f4f69e53b4aa8595c56836f12cc32e0b666ff87bc925e8ecf33287eb3a10e7c9fd008646b1cb5e75a2b66347772d3023822c20beda39df"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

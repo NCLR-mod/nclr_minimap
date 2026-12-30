@@ -2220,6 +2220,12 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let frame=st.frames;
     let view=TextureView{archive:st.world_key.clone(),dim:view_dim.clone(),layer:layer_key,center:[cx,cz],area,scale,mode:color_mode,dragging,frame};
     *lock(&TEXTURE_VIEW)=Some(view.clone());
+    let last_tick=lock(&TEXTURES).tick_seen;
+    if !dragging&&frame%6==0&&host.millis().saturating_sub(last_tick)>750&&host.hook_budget_remaining().is_none_or(|ms|ms>=25)&&!export::active(){
+        if let Some(cache)=st.caches.get_mut(&view_dim){
+            let _=restore_view(host,&view.archive,&view_dim,cache,layer_key,cx,cz,scale,rw.ceil()as i32,rh.ceil()as i32,frame,1);
+        }
+    }
     draw.fill([0.0,0.0,screen[0],screen[1]],0xff000000);
     let mut batch=std::mem::take(&mut st.terrain.batch);batch.clear();
     let filled=st.caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key)).map_or(0,|l|draw_texture_tiles(l,&view,&mut batch));
@@ -2406,7 +2412,8 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
 
     // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
     if !hidden && filled == 0 && remaining == 0 {
-        let hint = if cave.mode == CAVE_FLOOR {
+        let stored=st.caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key)).is_some_and(|l|!l.cells.is_empty());
+        let hint = if stored {"当前视野未完整记录，正在恢复地图".to_owned()} else if cave.mode == CAVE_FLOOR {
             format!("Y {} 附近暂无已记录的洞穴地面",cave.y)
         } else if cave.mode != 0 {
             format!("Y {} 当前范围暂无可见方块，部分区块可能未加载", cave.y)
@@ -2593,7 +2600,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     };
     let ms = host.millis().saturating_sub(t0);
     let (pending,failed)={let st=lock(&STATE);(dirty_pixels(&st.caches),st.save_error)};
-    let line = if pending>=BACKPRESSURE_CELLS||failed{format!("地图保存待处理 {} 格 · 保护旧档",pending)}else{format!("格 {} · 纹理 {} · {} ms", cells, quads, ms)};
+    let line = if pending>=BACKPRESSURE_CELLS||failed{format!("地图保存待处理 {} 格 · 保护旧档",pending)}else{format!("格 {} · 绘制 {} · {} ms", cells, quads, ms)};
     let [_, _, _, mh] = area;
     draw.fill([rx + 4.0, ry + mh - 18.0, draw.text_width(&line) + 10.0, 14.0], 0x90_00_00_00);
     draw.text(&line, [rx + 8.0, ry + mh - 16.0], 0xFF9A_A4_AE, false);
@@ -2968,7 +2975,9 @@ const TILE_TEXTURE_SLOTS:usize=128;
 struct TextureKey{generation:u32,tile:(i32,i32),mode:u8}
 struct TextureSlot{key:Option<TextureKey>,revision:u64,created:bool,used:u64,filled:usize}
 #[derive(Default)]
-struct TextureCache{slots:Vec<TextureSlot>,empty:HashMap<TextureKey,u64>,retry_after:u64,failures:u32}
+struct TextureCache{slots:Vec<TextureSlot>,empty:HashMap<TextureKey,u64>,retry_after:u64,failures:u32,cpu:Option<CpuTerrain>,tick_seen:u64}
+struct CpuTerrain{generation:u32,mode:u8,revision:u64,center:[f64;2],area:[f32;4],scale:f64,frame:u64,covered:HashSet<(i32,i32)>,batch:Vec<GuiDraw>,filled:usize}
+const FALLBACK_FILL_LIMIT:usize=10000;
 static TEXTURES:LazyLock<Mutex<TextureCache>>=LazyLock::new(||Mutex::new(TextureCache::default()));
 fn texture_id(slot:usize)->mod_api::Identifier{mod_api::Identifier::parse(&format!("nclr_minimap:terrain_tile_{slot:03}")).expect("static tile id")}
 fn tile_visible(tile:(i32,i32),view:&TextureView)->bool{
@@ -2992,7 +3001,7 @@ fn tile_image(level:&Level,tile:(i32,i32),mode:u8)->(Vec<u8>,usize){
  (pixels,filled)
 }
 fn draw_texture_tiles(level:&Level,view:&TextureView,batch:&mut Vec<GuiDraw>)->usize{
- let mut cache=lock(&TEXTURES);let mut filled=0;
+ let mut cache=lock(&TEXTURES);let mut filled=0;let mut covered=HashSet::new();let mut sprites=Vec::new();
  for (i,slot) in cache.slots.iter_mut().enumerate(){
     let Some(key)=slot.key else{continue};if key.generation!=level.generation||key.mode!=view.mode||!tile_visible(key.tile,view)||!level.visual_tiles.contains_key(&key.tile){continue}
     let [rx,ry,w,h]=view.area;let wx=key.tile.0 as f64*TILE_EDGE as f64;let wz=key.tile.1 as f64*TILE_EDGE as f64;
@@ -3000,26 +3009,35 @@ fn draw_texture_tiles(level:&Level,view:&TextureView,batch:&mut Vec<GuiDraw>)->u
     let sy=|z:f64|(ry+h/2.+((z-view.center[1])/view.scale)as f32).round()as i32;
     let x=sx(wx);let y=sy(wz);let ww=sx(wx+TILE_EDGE as f64)-x;let hh=sy(wz+TILE_EDGE as f64)-y;
     if ww<=0||hh<=0{continue}
-    batch.push(GuiDraw::Sprite{sprite:std::borrow::Cow::Owned(texture_id(i).to_string()),x,y,w:ww,h:hh,region:None,color:0xffffffff,blend:mod_api::client::hud_layout::Blend::Textured});
-    slot.used=view.frame;filled+=slot.filled;
+    sprites.push(GuiDraw::Sprite{sprite:std::borrow::Cow::Owned(texture_id(i).to_string()),x,y,w:ww,h:hh,region:None,color:0xffffffff,blend:mod_api::client::hud_layout::Blend::Textured});
+    covered.insert(key.tile);slot.used=view.frame;filled+=slot.filled;
  }
- // If the engine lacks atlas capacity, keep a bounded exact-resolution
- // fallback rather than locking up the game with a full-screen fill batch.
- if cache.failures>=3&&batch.is_empty(){
-    drop(cache);
-    let center=tile_of((view.center[0].floor()as i32,view.center[1].floor()as i32));
-    if let Some(&tile)=level.visual_tiles.keys().filter(|&&t|tile_visible(t,view)).min_by_key(|&&t|region_distance(t,center)){
-        let wx=tile.0 as f64*64.;let wz=tile.1 as f64*64.;
-        let [rx,ry,w,h]=view.area;let a=[rx+w/2.+((wx-view.center[0])/view.scale)as f32,ry+h/2.+((wz-view.center[1])/view.scale)as f32,(64./view.scale)as f32,(64./view.scale)as f32];
-        let mut fallback=Vec::new();filled=render_complete_chunks(level,a,[wx+32.,wz+32.],view.scale,view.mode,&mut fallback);fallback.truncate(1500);batch.extend(fallback);
+ // CPU is the always-available path. Never require a successful GPU upload
+ // (or even a client tick) before showing record data. Only complete chunks
+ // are drawn. Reuse CPU geometry on stationary frames; nearest missing
+ // chunks win if an unusually large visible archive exceeds the budget.
+ let missing=(covered.is_empty()&&!level.cells.is_empty())||level.visual_tiles.keys().any(|&t|tile_visible(t,view)&&!covered.contains(&t));
+ if missing{
+    let valid=cache.cpu.as_ref().is_some_and(|c|c.generation==level.generation&&c.mode==view.mode&&c.area==view.area&&c.scale==view.scale&&c.covered==covered);
+    let same=valid&&cache.cpu.as_ref().is_some_and(|c|c.center==view.center&&c.revision==level.revision);
+    let rebuild=!valid||!same&&cache.cpu.as_ref().is_none_or(|c|view.frame.wrapping_sub(c.frame)>=if view.dragging{4}else{3});
+    if rebuild{
+        let mut cpu=Vec::new();let count=render_complete_chunks_limited(level,view.area,view.center,view.scale,view.mode,&covered,FALLBACK_FILL_LIMIT,&mut cpu);
+        cache.cpu=Some(CpuTerrain{generation:level.generation,mode:view.mode,revision:level.revision,center:view.center,area:view.area,scale:view.scale,frame:view.frame,covered:covered.clone(),batch:cpu,filled:count});
     }
- }
+    if let Some(c)=cache.cpu.as_ref().filter(|c|c.generation==level.generation&&c.mode==view.mode&&c.scale==view.scale&&c.area==view.area){
+        let [dx,dy]=terrain_translation(view.center,c.center,view.scale);
+        batch.extend(c.batch.iter().filter_map(|item|match item{GuiDraw::Fill{x0,y0,x1,y1,color}=>Some(GuiDraw::Fill{x0:x0.saturating_add(dx),y0:y0.saturating_add(dy),x1:x1.saturating_add(dx),y1:y1.saturating_add(dy),color:*color}),_=>None}));
+        filled+=c.filled;
+    }
+ }else{cache.cpu=None;}
+ batch.extend(sprites);
  filled
 }
 pub(crate) fn texture_tick(host:&mut dyn ClientHost){
- if !host.playing()||!is_open(host){*lock(&TEXTURE_VIEW)=None;return}
+ if !is_open(host){*lock(&TEXTURE_VIEW)=None;return}
  let Some(view)=lock(&TEXTURE_VIEW).clone()else{return};
- if !world_ready(host)||!view_ready(host)||host.hook_budget_remaining().is_some_and(|ms|ms<30){return}
+ if !view_ready(host)||host.hook_budget_remaining().is_some_and(|ms|ms<8){return}
  let mut st=lock(&STATE);if st.world_key!=view.archive||view_dim_of(&st)!=view.dim{return}
  if !view.dragging&&!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS{
     if let Some(cache)=st.caches.get_mut(&view.dim){
@@ -3027,14 +3045,14 @@ pub(crate) fn texture_tick(host:&mut dyn ClientHost){
     }
  }
  let Some(level)=st.caches.get(&view.dim).and_then(|c|c.levels.get(&view.layer))else{return};
- let now=host.millis();let mut cache=lock(&TEXTURES);if now<cache.retry_after{return}
+ let now=host.millis();let mut cache=lock(&TEXTURES);cache.tick_seen=now;if now<cache.retry_after{return}
  let mut candidates:Vec<_>=level.visual_tiles.iter().filter(|(t,_)|tile_visible(**t,&view)).map(|(&tile,&rev)|(TextureKey{generation:level.generation,tile,mode:view.mode},rev)).collect();
  let center=tile_of((view.center[0].floor()as i32,view.center[1].floor()as i32));
  candidates.sort_unstable_by_key(|(k,_)|region_distance(k.tile,center));
  candidates.truncate(TILE_TEXTURE_SLOTS);
  let mut uploaded=0;
  for (key,rev)in candidates{
-    if uploaded>=2||host.millis().saturating_sub(now)>=5||host.hook_budget_remaining().is_some_and(|ms|ms<20){break}
+    if uploaded>=2||host.millis().saturating_sub(now)>=5||host.hook_budget_remaining().is_some_and(|ms|ms<6){break}
     let existing=cache.slots.iter().position(|s|s.key==Some(key));
     if existing.is_some_and(|i|cache.slots[i].revision==rev)||cache.empty.get(&key)==Some(&rev){continue}
     let (pixels,filled)=tile_image(level,key.tile,key.mode);
@@ -3071,6 +3089,17 @@ pub(crate) fn texture_tick(host:&mut dyn ClientHost){
  view.center=[8.,5.];view.dragging=true;view.frame+=1;let mut b=Vec::new();assert_eq!(draw_texture_tiles(&l,&view,&mut b),49*TILE_CELLS);assert_eq!(b.len(),49);
  for (a,b)in a.iter().zip(&b){if let(GuiDraw::Sprite{sprite:ia,x:xa,y:ya,w:wa,h:ha,..},GuiDraw::Sprite{sprite:ib,x:xb,y:yb,w:wb,h:hb,..})=(a,b){assert_eq!(ia,ib);assert_eq!((*xa-*xb,*ya-*yb), (8,5));assert_eq!((*wa,*ha),(*wb,*hb));}else{panic!("terrain is not sprite")}}
  *lock(&TEXTURES)=TextureCache::default();
+ let mut recorded=Level::new();for z in 0..16{for x in 0..16{insert_cell_inner(&mut recorded,(1,0,0),(x,z),Cell{color:0xff776655,..Cell::default()},false);}}
+ recorded.visual_tiles.clear();view.center=[8.,8.];view.area=[0.,0.,100.,100.];view.dragging=false;view.frame+=1;let mut cpu=vec![];assert_eq!(draw_texture_tiles(&recorded,&view,&mut cpu),256);assert!(!cpu.is_empty());assert!(cpu.iter().all(|d|matches!(d,GuiDraw::Fill{..})));
+ *lock(&TEXTURES)=TextureCache::default();
+}
+#[test]fn saved_map_displays_even_if_no_gpu_texture_or_tick_exists(){
+ let mut l=Level::new();let layer=(1,0,0);for z in 0..16{for x in 0..16{insert_cell_inner(&mut l,layer,(x,z),Cell{color:0xff776655,..Cell::default()},false);}}
+ // Use the real software fallback independently of any global GPU cache
+ // so this test can run alongside the texture-slot grouping regression.
+ let mut batch=vec![];let n=render_complete_chunks_limited(&l,[0.,0.,100.,100.],[8.,8.],1.,0,&HashSet::new(),10000,&mut batch);
+ assert_eq!(n,256);assert!(!batch.is_empty());assert!(batch.iter().all(|d|matches!(d,GuiDraw::Fill{..})));
+ let mut none=vec![];assert_eq!(render_complete_chunks_limited(&l,[0.,0.,100.,100.],[8.,8.],1.,0,&HashSet::from([(0,0)]),10000,&mut none),0);assert!(none.is_empty());
 }
 fn render_stride(_area:[f32;4],scale:f64)->i32{
     // Never merge several blocks while the map is at one block per
@@ -3106,11 +3135,19 @@ fn visible_complete_chunks(level:&Level,area:[f32;4],center:[f64;2],scale:f64)->
     ready
 }
 fn render_complete_chunks(level:&Level,area:[f32;4],center:[f64;2],scale:f64,mode:u8,out:&mut Vec<GuiDraw>)->usize{
+    render_complete_chunks_limited(level,area,center,scale,mode,&HashSet::new(),usize::MAX,out)
+}
+fn render_complete_chunks_limited(level:&Level,area:[f32;4],center:[f64;2],scale:f64,mode:u8,covered:&HashSet<(i32,i32)>,limit:usize,out:&mut Vec<GuiDraw>)->usize{
     let stride=render_stride(area,scale);let [rx,ry,rw,rh]=area;
     let sx=|x:i32|((rx+rw*0.5)as f64+(x as f64-center[0])/scale).round().clamp(rx as f64,(rx+rw)as f64)as i32;
     let sy=|z:i32|((ry+rh*0.5)as f64+(z as f64-center[1])/scale).round().clamp(ry as f64,(ry+rh)as f64)as i32;
     let mut filled=0;
-    for (cx,cz) in visible_complete_chunks(level,area,center,scale){
+    let mut chunks=visible_complete_chunks(level,area,center,scale);
+    let near=((center[0].floor()as i32).div_euclid(16),(center[1].floor()as i32).div_euclid(16));
+    chunks.sort_unstable_by_key(|&c|region_distance(c,near));
+    for (cx,cz) in chunks{
+        if covered.contains(&(cx.div_euclid(4),cz.div_euclid(4))){continue}
+        let before=out.len();let prior=filled;
         let (x,z)=(cx*16,cz*16);
         for dz in (0..16).step_by(stride as usize){
             let y0=sy(z+dz);let y1=sy(z+dz+stride);
@@ -3131,6 +3168,7 @@ fn render_complete_chunks(level:&Level,area:[f32;4],center:[f64;2],scale:f64,mod
                 if x0<x1{out.push(GuiDraw::Fill{x0,y0,x1,y1,color});}
             }
         }
+        if out.len()>limit{out.truncate(before);filled=prior;break}
     }
     filled
 }
