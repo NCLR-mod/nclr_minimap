@@ -44,7 +44,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
     BlockState, BlockStates, ChunkDeltaCursor, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
@@ -111,7 +110,10 @@ const CAVE_DEPTH: i32 = 12;
 const CAVE_FLOOR: u8 = 2;
 /// A bounded 16-block vertical window around the selected height. The
 /// client reads the entire batch of positions using one native call.
-const CAVE_FLOOR_SCAN: usize = 8;
+const CAVE_FLOOR_SCAN: usize = 32;
+const CAVE_FLOOR_FRAME:usize=128;
+const CAVE_FLOOR_MS:u64=8;
+const CAVE_REPAIR_SCAN:usize=8;
 /// 洞穴带的高度挪了多少格才把"探空"的格子作废重探。
 const CAVE_SHIFT: i32 = 4;
 /// Y 层的可调范围（主世界 -64..320，下界 0..128，末地 0..256）。
@@ -274,6 +276,7 @@ struct Level {
     /// 洞穴带采样用的"玩家高度"（换高度换了一截就得把探空的格子重来）。
     band_y: i32,
     cave_repair_cursor:usize,
+    cave_palette:HashMap<u32,CaveVoxel>,
     /// 上次重排队列是第几帧（0.8.2：拖动时用它限流，别每一帧都重排）。
     repack: u64,
 }
@@ -301,6 +304,7 @@ impl Level {
             used: 0,
             band_y: i32::MIN,
             cave_repair_cursor:0,
+            cave_palette:HashMap::new(),
             repack: 0,
         }
     }
@@ -2565,26 +2569,33 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         }
     }
 
-    // 7) 0.11.2：玩家所在位置用小地图同款白色箭头标在图上（朝向按视角方向旋转）。
-    //    拖动地图看别处时也照样标；人在屏幕外时留一行「视角已固定」的提示，按 P 回来。
-    if live {
-        let px = mx + ((camera.position[0] - cx) / scale) as f32;
-        let py = my + ((camera.position[2] - cz) / scale) as f32;
-        let inside = px >= rx + 9.0 && py >= ry + 9.0 && px <= rx + rw - 9.0 && py <= ry + rh - 9.0;
-        if inside {
-            player_marker(draw, px, py, camera.yaw);
-        } else if !hidden && !following {
-            let hint = "视角已固定 · 按 P 回到你所在的位置";
-            let width = draw.text_width(hint);
-            draw.fill(
-                [mx - width * 0.5 - 6.0, ry + rh - 44.0, width + 12.0, 16.0],
-                0xA0_00_00_00,
-            );
-            draw.text(hint, [mx - width * 0.5, ry + rh - 40.0], GOLD, true);
-        }
-    }
     for (text, [sx, sy], color) in bubbles {
         bubble(draw, sx, sy, &text, color);
+    }
+    // Player coordinates must use the actual local player, the same source
+    // as camera-follow. Draw an opaque, outlined marker even when the
+    // platform does not expose the map sprite atlas.
+    if live {
+        let pos=host.local_player().and_then(|p|p.entity().position(host)).filter(|p|p.iter().all(|v|v.is_finite())).unwrap_or(camera.position);
+        let px=mx+((pos[0]-cx)/scale)as f32;
+        let py=my+((pos[2]-cz)/scale)as f32;
+        if let Some((point,edge))=player_indicator(area,[px,py]){
+            let dir=if edge{[px-mx,py-my]}else{player_direction(camera.yaw)};
+            player_marker(draw,point[0],point[1],dir);
+            if edge&&!hidden{
+                let label="玩家";let width=draw.text_width(label);
+                let tx=(point[0]-width/2.).clamp(rx+2.,(rx+rw-width-2.).max(rx+2.));
+                let ty=if point[1]>my{point[1]-20.}else{point[1]+10.};
+                draw.fill([tx-2.,ty-2.,width+4.,13.],0xD0101010);
+                draw.text(label,[tx,ty],0xffffffff,true);
+            }
+        }
+        if !hidden && !following && player_indicator(area,[px,py]).is_some_and(|(_,edge)|edge){
+            let hint="视角已固定 · 按 P 回到你所在的位置";
+            let width=draw.text_width(hint);
+            draw.fill([mx-width*0.5-6.0,ry+rh-44.0,width+12.0,16.0],0xA0000000);
+            draw.text(hint,[mx-width*0.5,ry+rh-40.0],GOLD,true);
+        }
     }
 
     // 8) 选中的维度没有任何记录：直接说清楚（还在采样就先不说）。
@@ -2888,7 +2899,7 @@ fn scan(
     }
     // 3) Only genuine samples of this resolution enter its archive.
     // Other resolutions are a display fallback, never a new observation.
-    let budget=if key.1==CAVE_FLOOR||cave{CAVE_SCAN_PER_FRAME}else if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
+    let budget=if key.1==CAVE_FLOOR{CAVE_FLOOR_FRAME}else if cave{CAVE_SCAN_PER_FRAME}else if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
     let (ask,offsets,processed)=cache.levels.get_mut(&key).map_or_else(
         ||(Vec::new(),Vec::new(),0),|level|plan_acquisition_live(level,budget,q,Some(&roster)));
     // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
@@ -2900,7 +2911,7 @@ fn scan(
         let start = host.millis();
         if let Some(level) = cache.levels.get_mut(&key) {
             while asked < ask.len() {
-                if asked > 0 && host.millis().saturating_sub(start) >= if key.1==CAVE_FLOOR||cave{CAVE_SCAN_MS}else{SCAN_MS} {
+                if asked > 0 && host.millis().saturating_sub(start) >= if key.1==CAVE_FLOOR{CAVE_FLOOR_MS}else if cave{CAVE_SCAN_MS}else{SCAN_MS} {
                     break;
                 }
                 let end = (asked + if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else if cave{16}else{SCAN_CHUNK}).min(ask.len());
@@ -2975,7 +2986,7 @@ fn plan_acquisition_live(level:&mut Level,budget:usize,q:i32,loaded:Option<&Hash
 }
 fn cave_repair_batch(level:&mut Level,chunk:(i32,i32))->Vec<(i32,i32)>{
     let mut out=Vec::new();
-    for _ in 0..CAVE_FLOOR_SCAN{
+    for _ in 0..CAVE_REPAIR_SCAN{
         let i=level.cave_repair_cursor%256;level.cave_repair_cursor=(i+1)%256;
         let p=(chunk.0*16+(i%16)as i32,chunk.1*16+(i/16)as i32);
         if recorded_sample(level,p)&&level.disk_seen.contains(&tile_of(p)){out.push(p);}
@@ -2990,7 +3001,7 @@ fn cave_repair_batch(level:&mut Level,chunk:(i32,i32))->Vec<(i32,i32)>{
     assert!(cave_repair_batch(&mut l,chunk).is_empty());
     l.cave_repair_cursor=0;l.disk_seen.insert(tile_of(start));
     assert_eq!(cave_repair_batch(&mut l,chunk),vec![start,(-15,32)]);
-    assert_eq!(l.cave_repair_cursor,CAVE_FLOOR_SCAN);
+    assert_eq!(l.cave_repair_cursor,CAVE_REPAIR_SCAN);
     assert!(l.cells.contains_key(&(0,32)));assert_eq!(l.cells.len(),3);
 }
 fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
@@ -3385,7 +3396,7 @@ fn cave_window(y:i32,min:i32,height:i32)->Option<(i32,i32)>{
 fn mark_cave_missing(level:&mut Level,need:&[(i32,i32)]){
     for &k in need{level.mark_missing(k);}
 }
-/// A maximum of eight columns and sixteen Y values per native read, plus
+/// A maximum of 32 columns and sixteen Y values per native read, plus
 /// one actual underground biome and two light reads per discovered floor.
 fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:LevelKey,need:&[(i32,i32)]){
     let (q,_,y)=key;
@@ -3406,8 +3417,16 @@ fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:Le
     // bounded positions and never interpret a failed read as air.
     let states=host.block_states();
     // Resolve each distinct id just once in this bounded batch.
-    let mut palette:HashMap<u32,Option<CaveVoxel>>=HashMap::new();
+    let mut palette=std::mem::take(&mut level.cave_palette);
+    if palette.len()>4096{palette.clear();}
+    let began=host.millis();
     for (index,&k) in need.iter().enumerate(){
+        // Larger native batches reduce cross-WASM overhead, but old
+        // clients' per-block fallback still respects the hook deadline.
+        if index>0&&index%8==0&&(host.hook_budget_remaining().is_some_and(|ms|ms<15)
+            ||raw.is_none()&&host.millis().saturating_sub(began)>=CAVE_FLOOR_MS){
+            mark_cave_missing(level,&need[index..]);break
+        }
         let p0=index*span;
         let decode=|state:BlockState|{
             let rgb=map_rgb(&states,state);
@@ -3416,7 +3435,11 @@ fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:Le
         };
         let voxels=(0..span).map(|i|{
             if let Some(ids)=raw.as_ref(){
-                ids[p0+i].and_then(|id|*palette.entry(id).or_insert_with(||decode(host.block_state_from_id(id)?)))
+                ids[p0+i].and_then(|id|{
+                    if let Some(v)=palette.get(&id){return Some(*v)}
+                    let v=decode(host.block_state_from_id(id)?)?;
+                    if palette.len()<4096{palette.insert(id,v);}Some(v)
+                })
             }else{
                 let pos=positions[p0+i];
                 if !world.is_loaded(host,pos){return None}
@@ -3439,6 +3462,7 @@ fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:Le
         };
         insert_cell(level,key,k,cell);
     }
+    level.cave_palette=palette;
 }
 
 /// 写一格，顺手把明暗算好，并重算靠它吃饭的南、东两格。
@@ -3897,25 +3921,58 @@ fn bubble(draw: &mut dyn DrawContext, x: f32, y: f32, text: &str, color: u32) {
 /// 0.11.6：全屏地图上的玩家位置标记直接复用引擎小地图那张原版地图装饰贴图
 /// `map/decorations/player`（8×8 GUI 像素，小地图中心箭头就是它），按视角朝向旋转
 /// （地图上北下南、左西右东）。不再自绘 18px 的大号矢量箭头。
-fn player_marker(draw: &mut dyn DrawContext, x: f32, y: f32, yaw: f32) {
-    let draws = [
-        GuiDraw::Push(vec![
-            PoseOp::Translate(x, y),
-            PoseOp::Rotate(yaw.to_radians()),
-        ]),
-        GuiDraw::Sprite {
-            sprite: std::borrow::Cow::Borrowed("map/decorations/player"),
-            x: -4,
-            y: -4,
-            w: 8,
-            h: 8,
-            region: None,
-            color: 0xFFFF_FFFF,
-            blend: Blend::Textured,
-        },
-        GuiDraw::Pop,
-    ];
-    let _ = draw.gui_paint(&draws);
+fn player_direction(yaw:f32)->[f32;2]{
+    let yaw=if yaw.is_finite(){yaw.to_radians()}else{0.};
+    let (s,c)=yaw.sin_cos();[-s,c]
+}
+fn player_indicator(area:[f32;4],pos:[f32;2])->Option<([f32;2],bool)>{
+    let [x,y,w,h]=area;
+    if w<22.||h<22.||!pos.iter().all(|v|v.is_finite()){return None}
+    let centre=[x+w/2.,y+h/2.];
+    let dx=pos[0]-centre[0];let dy=pos[1]-centre[1];
+    let wx=w/2.-11.;let hy=h/2.-11.;
+    let factor=(wx/dx.abs().max(0.001)).min(hy/dy.abs().max(0.001)).min(1.);
+    Some(([centre[0]+dx*factor,centre[1]+dy*factor],factor<1.))
+}
+// The arrow consists of small horizontal spans instead of an unavailable
+// GUI atlas sprite or pose stack. Dark outline keeps it visible on any terrain.
+fn player_marker_spans(dir:[f32;2])->Vec<(i32,i32,i32,u32)>{
+    let len=dir[0].hypot(dir[1]);
+    let (dx,dy)=if len.is_finite()&&len>0.001{(dir[0]/len,dir[1]/len)}else{(0.,1.)};
+    let color=|x:i32,y:i32|{
+        let longitudinal=x as f32*dx+y as f32*dy;
+        let lateral=(x as f32*dy-y as f32*dx).abs();
+        let white=longitudinal>=-4.5&&longitudinal<=5.5&&lateral<=(5.5-longitudinal)*0.47&&
+            (longitudinal>=-2.0||lateral>=(-longitudinal-2.0)*0.42);
+        let outline=longitudinal>=-6.&&longitudinal<=6.8&&lateral<=(6.8-longitudinal)*0.53;
+        if white{0xffffffff}else if outline{0xff101010}else{0}
+    };
+    let mut out=vec![];
+    for y in -8..=8{let mut x=-8;while x<=8{
+        let c=color(x,y);let start=x;x+=1;
+        while x<=8&&color(x,y)==c{x+=1;}
+        if c!=0{out.push((start,y,x-start,c));}
+    }}
+    out
+}
+fn player_marker(draw:&mut dyn DrawContext,x:f32,y:f32,dir:[f32;2]){
+    for (sx,sy,w,c) in player_marker_spans(dir){
+        draw.fill([x.round()+sx as f32,y.round()+sy as f32,w as f32,1.],c);
+    }
+}
+#[test]fn visible_player_arrow_and_offscreen_direction(){
+    let centre=player_indicator([0.,0.,100.,80.],[50.,40.]).unwrap();assert_eq!(centre,([50.,40.],false));
+    let (edge,off)=player_indicator([0.,0.,100.,80.],[150.,40.]).unwrap();
+    assert!(off);assert_eq!(edge,[89.,40.]);
+    for yaw in [0.,90.,180.,270.]{
+        let span=player_marker_spans(player_direction(yaw));
+        assert!(span.iter().any(|s|s.3==0xffffffff));
+        assert!(span.iter().any(|s|s.3==0xff101010));assert!(span.len()<100);
+    }
+    let south=player_marker_spans(player_direction(0.));
+    let north=player_marker_spans(player_direction(180.));
+    assert_ne!(south,north);
+    assert!(player_indicator([0.,0.,100.,80.],[f32::NAN,0.]).is_none());
 }
 
 fn menu_layout(height:f32,items:usize,lines:usize)->(f32,f32,usize){

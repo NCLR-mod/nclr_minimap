@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.18"
-description = "0.27.18：修复岩浆怪原版分段头像及洞穴地面真实取样；保留稳定地表地图与4区块采集。"
+version = "0.27.19"
+description = "0.27.19：洞穴地面批量加速及独立玩家方向箭头，保持地表地图与4区块采集。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "31217500b7383c6dec4dbcbe9b03fab156131f93623826acd1c2c9e1a72a75368f777ac19bab9fa2925ca08966955a588ea762aacde79d540b77867e03455a64"
+sha512 = "12df04b80c018614954009b7f6a64250e820810ccc981d91a960ad6531916f89c5c82c763131310c6d1771ea02a937f880a44920f9bd147fe22d0477f5a93999"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
