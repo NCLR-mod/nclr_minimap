@@ -59,6 +59,7 @@ impl Hooks for MinimapMod {
         map::poll_landing(host);
         let mobs = cfg::cfg().mobs;
         map::tick_scan(host, mobs);
+        map::texture_tick(host);
         // 地图菜单里点的「传送」：输入钩子只有 `&dyn ClientHost`（发不了聊天），
         // 命令先存在 map 里，在这里用 `&mut` 发出去——等同玩家自己敲 `/tp`。
         if let Some(line) = map::take_teleport() {

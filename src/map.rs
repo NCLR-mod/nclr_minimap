@@ -122,7 +122,7 @@ const MAX_LAYER_Y: i32 = 320;
 /// 一屏铺 398×278 ≈ 11 万格，同样的覆盖范围里地形细节再翻一倍（0.6.x 的四倍）。
 /// 填充仍然按 SCAN_MS 分批走，一帧只花十几毫秒，铺满大约十秒。
 const MAX_CELLS: f32 = 48_000.0;
-const MAX_LIVE_CHUNK_RADIUS:i32=8;
+const MAX_LIVE_CHUNK_RADIUS:i32=4;
 /// 一个 GUI 像素盖几个方块。0.12.0 起滚轮 / ± 按钮 / 键盘可自由缩放。
 const DEFAULT_SCALE: f64 = 1.0;
 /// 世界地图缩放范围：越小越近，越大越远（和 Xaero 一样可缩很远）。
@@ -243,6 +243,7 @@ static LEVEL_GENERATION:AtomicU32=AtomicU32::new(1);
 struct Level {
     generation:u32,
     revision:u64,
+    visual_tiles:HashMap<(i32,i32),u64>,
     disk_retry:HashMap<(i32,i32),u64>,
     disk_waiting:HashSet<(i32,i32)>,
     cells: HashMap<(i32, i32), Cell>,
@@ -280,7 +281,7 @@ struct Level {
 impl Level {
     fn new() -> Self {
         Self {
-            generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,disk_retry:HashMap::new(),disk_waiting:HashSet::new(),
+            generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,visual_tiles:HashMap::new(),disk_retry:HashMap::new(),disk_waiting:HashSet::new(),
             cells: HashMap::new(),
             dirty_tiles:HashSet::new(),dirty_cells:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
@@ -303,6 +304,10 @@ impl Level {
         }
     }
 
+    fn reindex_visual(&mut self){
+        self.visual_tiles.clear();
+        for (&k,c) in &self.cells{if c.recorded(){self.visual_tiles.insert(tile_of(k),self.revision);}}
+    }
     fn mark_missing(&mut self,k:(i32,i32)){
         if self.missing.len()<MISSING_CAP&&self.missing.insert(k){self.missing_queue.push_back(k);}
     }
@@ -342,7 +347,7 @@ impl Level {
     /// 整个作废（格子太多时用）：下次按当前视野重排。
     fn clear(&mut self) {
         let before=self.cells.len();self.cells.retain(|k,_|self.dirty_cells.contains(k));
-        if before!=self.cells.len(){self.revision=self.revision.wrapping_add(1);}
+        if before!=self.cells.len(){self.revision=self.revision.wrapping_add(1);self.reindex_visual();}
         self.disk_seen.clear();self.disk_retry.clear();self.disk_waiting.clear();
         self.pending.clear();
         self.cursor = 0;
@@ -994,18 +999,17 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
     }
     let cfg=cfg::cfg();
     if cfg.map&&ticks%2==0&&!export::active()&&(cfg.record_new||cfg.record_existing) {
-        // Keep recording the actual explored dimension while browsing an
-        // offline dimension; avoid duplicating the live render scan. The
-        // bounded refresh of known cells can still run while the map is open.
+        // Both minimap and fullscreen use the same player-centered bounded
+        // tick scanner; drawing never runs an independent terrain scan.
         let live_map=is_open(host)&&host.camera().is_some_and(|c|view_dim_of(&lock(&STATE))==c.dimension);
         let (explore,refresh)=recording_work(cfg.record_new,cfg.record_existing,live_map,ticks);
         if explore||refresh {background_map(host,ticks as u64,explore,refresh);}
     }
 }
 /// Original independent policies for acquiring unknown and refreshing known
-/// map samples. The live fullscreen renderer owns its exploration pass.
-fn recording_work(new:bool,existing:bool,live_map:bool,ticks:u32)->(bool,bool){
- (new&&!live_map&&ticks%2==0,existing&&ticks%20==4)
+/// map samples. All new acquisition runs in bounded client ticks.
+fn recording_work(new:bool,existing:bool,_live_map:bool,ticks:u32)->(bool,bool){
+ (new&&ticks%2==0,existing&&ticks%20==4)
 }
 fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(Cell::recorded)}
 #[test]fn known_sample_cannot_enter_acquisition_after_disk_restore(){
@@ -1026,7 +1030,7 @@ fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_so
  assert_eq!(recording_work(false,true,false,4),(false,true));
  assert_eq!(recording_work(true,false,false,4),(true,false));
  assert_eq!(recording_work(false,false,false,4),(false,false));
- assert_eq!(recording_work(true,true,true,4),(false,true));
+ assert_eq!(recording_work(true,true,true,4),(true,true));
  assert_eq!(recording_work(true,true,false,8),(true,false));
  assert_eq!(recording_work(true,true,false,6),(true,false));
  assert_eq!(recording_work(false,true,false,8),(false,false));
@@ -1717,6 +1721,7 @@ fn recompute_shading(level: &mut Level, key: LevelKey) {
         }
     }
     if changed{level.revision=level.revision.wrapping_add(1);}
+    level.reindex_visual();
 }
 
 // Version 3 is a bounded, atomic write-ahead checkpoint, not a lossy terrain
@@ -2209,194 +2214,20 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // The chosen zoom layer remains accurate even when acquisition is paused.
     st.caches.get_mut(&view_dim).unwrap().q=q;
 
-    trim_global(&mut st);
-    let ram_available=!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS;
-    // Restore only exact visible tiles, never substitute stale coarse tiles.
-    if ram_available&&!st.drag.as_ref().is_some_and(|d|d.moved)&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
-        let world_key=st.world_key.clone();let frame=st.frames;
-        let _=restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,RESTORE_REGIONS_PER_FRAME);
-    }
-    // 1) 补缓存：队列从玩家脚下按圈往外排好，每帧只取队首那一批。
-    let frame = st.frames;
-    // 0.8.2：手指正拖着地图。拖动时重排要限流（重排一次要按圈生成十几万个格子）。
-    let dragging = st.drag.as_ref().is_some_and(|drag| drag.moved);
-    // Read-only replay may restore already committed disk tiles for viewing,
-    // but cannot acquire new world pixels into the immutable checkpoint.
-    let (remaining, total) = if access==ArchiveAccess::Ready && live && cfg.map&&cfg.record_new&&ram_available {
-        let player = host.local_player();
-        let player_pos=player.as_ref().and_then(|p|p.entity().position(host)).filter(|p|p.iter().all(|n|n.is_finite())).unwrap_or(cam);
-        let level = player.as_ref().and_then(|player| player.level(host));
-        match level {
-            Some(level) if level.dimension().id(host).as_deref()==Some(view_dim.as_str()) => scan(
-                st.caches.get_mut(&view_dim).unwrap(),
-                host,
-                &level,
-                layer_key,
-                player_pos[0],
-                player_pos[1],
-                player_pos[2],
-                roofed(&view_dim)&&cave.mode==0,
-                cx,
-                cz,
-                step,
-                cols,
-                rows,
-                frame,
-                dragging,
-            ),
-            _ => (0, 0),
-        }
-    } else {
-        (0, 0)
-    };
-
-    if access==ArchiveAccess::Ready && live && cfg.map && cfg.record_new && (remaining != total || remaining == 0) {
-        st.dirty = true;
-    }
-
-    // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
-    //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
-    draw.fill([0.0, 0.0, screen[0], screen[1]], 0xFF000000);
-
-    // 3) 地形：一份批次缓存着，视野没变、缓存没长就原样再交一次；
-    //    重排时把同一行的同色格合并成一条，矩形数能少一大半。
-    let color_mode = st.color_mode;
-    let shape = [
-        (step * 1000.0) as i64,
-        cols as i64,
-        rows as i64,
-        cell as i64,
-        rx as i64,
-        ry as i64,
-        rw as i64,
-        rh as i64,
-        q as i64,
-        cave.mode as i64,
-        layer_key.2 as i64,
-        0, // Dragging translates the exact same precision batch.
-        // 0.13.0：着色模式切换要重画地形。
-        color_mode as i64,
-    ];
-    let key = [
-        cx as i64,
-        cz as i64,
-        shape[0],
-        shape[1],
-        shape[2],
-        shape[3],
-        shape[4],
-        shape[5],
-        shape[6],
-        shape[7],
-        shape[8],
-        shape[9],
-        shape[10],
-        shape[12],
-    ];
-    let (filled, lod_blocks, lod_chunks) = {
-        let Maps {
-            caches,
-            terrain,
-            lod_age,
-            lod_blocks,
-            lod_chunks,
-            frames,
-            ..
-        } = &mut *st;
-        let cache = caches.get(&view_dim).unwrap();
-        let level=cache.levels.get(&layer_key);
-        let count=level.map_or(0,|level|level.cells.len());
-        let versions=level.map_or_else(Vec::new,|l|vec![(layer_key,l.generation,l.revision)]);
-        let same_view = terrain.dim == view_dim && terrain.key == key;
-        // 0.8.4：形状没变（缩放、层级、地图区都一样）时，拖动只是把画面整体挪一格半格，
-        // 现成批次直接平移就够，一次拖动不再重排十几万格（这是 0.8.3 还在崩的原因）。
-        let same_shape = terrain.dim == view_dim && terrain.shape == shape;
-        let repacked_now = level.is_some_and(|level| level.repack == *frames);
-        let rebuild = if !same_shape {
-            // 形状变了（缩放/换层/换维度/进出拖动）：必须重画。重排和重建分两帧做，
-            // 别在同一帧里叠两件重活；拖动中那份是半分辨率，成本只有 1/4，可以每帧画。
-            if dragging {
-                true
-            } else {
-                !repacked_now || terrain.batch.is_empty()
-            }
-        } else if same_view && terrain.cells == count && terrain.versions == versions {
-            false
-        } else if dragging {
-            // 0.8.6：拖动中不再只平移（那样拖过原屏幕就是一片空白，很难受），
-            // 改成每 3 帧用半分辨率（隔一格取一次，格数 1/4）重画一次：
-            // 中间两帧还是纯平移，保证跟手；地形大约 20Hz 刷新，够看清走到哪了。
-            frames.wrapping_sub(terrain.built) >= 3
-        } else if terrain.key != key {
-            // 刚松手、中心变了但形状没变：一帧就补一次，别等 TERRAIN_REFRESH；
-            // 但这一帧要是刚重排过队列，就先交平移后的旧批次，重活别叠在一帧里。
-            !repacked_now || terrain.batch.is_empty()
-        } else {
-            // 还在加载：最多每 TERRAIN_REFRESH 帧重排一次，先把上一份交出去。
-            // 刚重排过队列的那一帧先不重建，单帧只留一件重活。
-            (!repacked_now || terrain.batch.is_empty())
-                && (remaining == 0 || frames.wrapping_sub(terrain.built) >= TERRAIN_REFRESH)
-        };
-        if rebuild {
-            // 0.8.4：复用上一份批次的缓冲区，别每两帧就重新分配一个几 MB 的 Vec。
-            let mut batch = std::mem::take(&mut terrain.batch);
-            batch.clear();
-            if batch.capacity() < (cols * rows) as usize / 3 {
-                batch.reserve((cols * rows) as usize / 3 - batch.capacity());
-            }
-            let filled=if let Some(level)=level{
-                render_complete_chunks(level,area,[cx,cz],scale,color_mode,&mut batch)
-            }else{0};
-            terrain.batch = batch;
-            terrain.dim = view_dim.clone();
-            terrain.key = key;
-            terrain.shape = shape;
-            terrain.orig = [cx, cz];
-            terrain.shift = [0, 0];
-            terrain.filled = filled;
-            terrain.cells = count;terrain.versions=versions;
-            terrain.built = *frames;
-        } else if same_shape {
-            // 只是平移：把整份批次的坐标挪一下。合并后的矩形一般两万条上下，
-            // 纯加法，比重新扫十八万格便宜两个数量级，拖动也就跟得上手指。
-            let [want_x,want_y]=terrain_translation([cx,cz],terrain.orig,scale);
-            let (dx,dy)=(want_x.saturating_sub(terrain.shift[0]),want_y.saturating_sub(terrain.shift[1]));
-            if dx != 0 || dy != 0 {
-                for item in terrain.batch.iter_mut() {
-                    if let GuiDraw::Fill { x0, y0, x1, y1, .. } = item {
-                        *x0=x0.saturating_add(dx);
-                        *x1=x1.saturating_add(dx);
-                        *y0=y0.saturating_add(dy);
-                        *y1=y1.saturating_add(dy);
-                    }
-                }
-                terrain.shift = [want_x, want_y];
-            }
-        }
-        let filled = terrain.filled;
-        let (mut blocks, mut chunks) = (*lod_blocks, *lod_chunks);
-        if live && !dragging {
-            // 拖动中不数 LOD（要遍历整层十几万格），松手后自然补上。
-            *lod_age = lod_age.wrapping_add(1);
-            if *lod_age % 30 == 1 {
-                let (b, c) = match cache.levels.get(&layer_key) {
-                    Some(level) => lod(&level.cells, q, cam[0], cam[2]),
-                    None => (0.0, 0),
-                };
-                blocks = b;
-                chunks = c;
-            }
-        }
-        (filled, blocks, chunks)
-    };
-    if live {
-        st.lod_blocks = lod_blocks;
-        st.lod_chunks = lod_chunks;
-    }
-    if !st.terrain.batch.is_empty() {
-        draw.push_clip(area);
-        let _ = draw.gui_paint(&st.terrain.batch);
-        draw.pop_clip();
+    let dragging=st.drag.as_ref().is_some_and(|d|d.moved);
+    let (remaining,total)=st.caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key)).map_or((0,0),|l|(l.remaining(),l.pending.len()));
+    let color_mode=st.color_mode;
+    let frame=st.frames;
+    let view=TextureView{archive:st.world_key.clone(),dim:view_dim.clone(),layer:layer_key,center:[cx,cz],area,scale,mode:color_mode,dragging,frame};
+    *lock(&TEXTURE_VIEW)=Some(view.clone());
+    draw.fill([0.0,0.0,screen[0],screen[1]],0xff000000);
+    let mut batch=std::mem::take(&mut st.terrain.batch);batch.clear();
+    let filled=st.caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key)).map_or(0,|l|draw_texture_tiles(l,&view,&mut batch));
+    st.terrain.batch=batch;
+    if !st.terrain.batch.is_empty(){
+        let _=draw.push_clip(area);
+        let _=draw.gui_paint(&st.terrain.batch);
+        let _=draw.pop_clip();
     }
     if st.grid {
         draw_chunk_grid(draw, area, cx, cz, scale);
@@ -2762,7 +2593,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     };
     let ms = host.millis().saturating_sub(t0);
     let (pending,failed)={let st=lock(&STATE);(dirty_pixels(&st.caches),st.save_error)};
-    let line = if pending>=BACKPRESSURE_CELLS||failed{format!("地图保存待处理 {} 格 · 保护旧档",pending)}else{format!("格 {} · 面 {} · {} ms", cells, quads, ms)};
+    let line = if pending>=BACKPRESSURE_CELLS||failed{format!("地图保存待处理 {} 格 · 保护旧档",pending)}else{format!("格 {} · 纹理 {} · {} ms", cells, quads, ms)};
     let [_, _, _, mh] = area;
     draw.fill([rx + 4.0, ry + mh - 18.0, draw.text_width(&line) + 10.0, 14.0], 0x90_00_00_00);
     draw.text(&line, [rx + 8.0, ry + mh - 16.0], 0xFF9A_A4_AE, false);
@@ -2922,11 +2753,11 @@ fn allowed_chunks(resident:Option<&HashSet<(i32,i32)>>,center:(i32,i32),radius:i
     allowed
 }
 #[test]fn render_distance_caps_actual_new_chunks_and_black_unknown(){
-    assert_eq!([render_chunk_radius(2),render_chunk_radius(8),render_chunk_radius(32)],[2,8,8]);
+    assert_eq!([render_chunk_radius(2),render_chunk_radius(8),render_chunk_radius(32)],[2,4,4]);
     let resident=HashSet::from([(-10,3),(-2,3),(-1,3),(7,3)]);
     assert_eq!(allowed_chunks(Some(&resident),(-2,3),2),HashSet::from([(-2,3),(-1,3)]));
-    assert_eq!(allowed_chunks(Some(&resident),(-2,3),32),HashSet::from([(-10,3),(-2,3),(-1,3)]));
-    assert_eq!(allowed_chunks(None,(-2,3),8).len(),289);
+    assert_eq!(allowed_chunks(Some(&resident),(-2,3),32),HashSet::from([(-2,3),(-1,3)]));
+    assert_eq!(allowed_chunks(None,(-2,3),8).len(),81);
     assert!(display_sample(None,(7,3)).is_none());
 }
 fn sample_loaded(k:(i32,i32),q:i32,loaded:&HashSet<(i32,i32)>)->bool{
@@ -3125,6 +2956,122 @@ fn display_sample(level:Option<&Level>,key:(i32,i32))->Option<Cell>{
 // The sampling/painting stride is a pure function of stable view size and
 // zoom, not dragging, position, archive coverage or which chunk was loaded.
 // Paint only within a genuinely complete one-block-resolution chunk.
+// A durable region holds 4x4 chunks (64x64 true one-block pixels).
+// Render these as cached atlas textures rather than tens of thousands of
+// individually serialized GUI quads each frame. Textures are created only
+// on client ticks and reused across dragging/zoom; unknown chunks stay black.
+#[derive(Clone)]
+struct TextureView{archive:String,dim:String,layer:LevelKey,center:[f64;2],area:[f32;4],scale:f64,mode:u8,dragging:bool,frame:u64}
+static TEXTURE_VIEW:LazyLock<Mutex<Option<TextureView>>>=LazyLock::new(||Mutex::new(None));
+const TILE_TEXTURE_SLOTS:usize=128;
+#[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
+struct TextureKey{generation:u32,tile:(i32,i32),mode:u8}
+struct TextureSlot{key:Option<TextureKey>,revision:u64,created:bool,used:u64,filled:usize}
+#[derive(Default)]
+struct TextureCache{slots:Vec<TextureSlot>,empty:HashMap<TextureKey,u64>,retry_after:u64,failures:u32}
+static TEXTURES:LazyLock<Mutex<TextureCache>>=LazyLock::new(||Mutex::new(TextureCache::default()));
+fn texture_id(slot:usize)->mod_api::Identifier{mod_api::Identifier::parse(&format!("nclr_minimap:terrain_tile_{slot:03}")).expect("static tile id")}
+fn tile_visible(tile:(i32,i32),view:&TextureView)->bool{
+ let x=tile.0 as f64*TILE_EDGE as f64;let z=tile.1 as f64*TILE_EDGE as f64;
+ let hx=view.area[2]as f64*view.scale/2.;let hz=view.area[3]as f64*view.scale/2.;
+ x<view.center[0]+hx&&x+TILE_EDGE as f64>view.center[0]-hx&&z<view.center[1]+hz&&z+TILE_EDGE as f64>view.center[1]-hz
+}
+fn tile_image(level:&Level,tile:(i32,i32),mode:u8)->(Vec<u8>,usize){
+ let mut pixels=vec![0u8;TILE_CELLS*4];for p in pixels.chunks_exact_mut(4){p[3]=255}
+ let mut filled=0;let x=tile.0*TILE_EDGE;let z=tile.1*TILE_EDGE;
+ for cz in 0..4{for cx in 0..4{
+    if !complete_chunk(level,(tile.0*4+cx,tile.1*4+cz)){continue}
+    for dz in 0..16{for dx in 0..16{
+        let (lx,lz)=(cx*16+dx,cz*16+dz);
+        let color=level.cells.get(&(x+lx,z+lz)).map_or(0,|c|mode_cell_color(c,mode));
+        let i=((lz*TILE_EDGE+lx)as usize)*4;
+        pixels[i..i+4].copy_from_slice(&[(color>>16)as u8,(color>>8)as u8,color as u8,255]);
+        if color!=0{filled+=1;}
+    }}
+ }}
+ (pixels,filled)
+}
+fn draw_texture_tiles(level:&Level,view:&TextureView,batch:&mut Vec<GuiDraw>)->usize{
+ let mut cache=lock(&TEXTURES);let mut filled=0;
+ for (i,slot) in cache.slots.iter_mut().enumerate(){
+    let Some(key)=slot.key else{continue};if key.generation!=level.generation||key.mode!=view.mode||!tile_visible(key.tile,view)||!level.visual_tiles.contains_key(&key.tile){continue}
+    let [rx,ry,w,h]=view.area;let wx=key.tile.0 as f64*TILE_EDGE as f64;let wz=key.tile.1 as f64*TILE_EDGE as f64;
+    let sx=|x:f64|(rx+w/2.+((x-view.center[0])/view.scale)as f32).round()as i32;
+    let sy=|z:f64|(ry+h/2.+((z-view.center[1])/view.scale)as f32).round()as i32;
+    let x=sx(wx);let y=sy(wz);let ww=sx(wx+TILE_EDGE as f64)-x;let hh=sy(wz+TILE_EDGE as f64)-y;
+    if ww<=0||hh<=0{continue}
+    batch.push(GuiDraw::Sprite{sprite:std::borrow::Cow::Owned(texture_id(i).to_string()),x,y,w:ww,h:hh,region:None,color:0xffffffff,blend:mod_api::client::hud_layout::Blend::Textured});
+    slot.used=view.frame;filled+=slot.filled;
+ }
+ // If the engine lacks atlas capacity, keep a bounded exact-resolution
+ // fallback rather than locking up the game with a full-screen fill batch.
+ if cache.failures>=3&&batch.is_empty(){
+    drop(cache);
+    let center=tile_of((view.center[0].floor()as i32,view.center[1].floor()as i32));
+    if let Some(&tile)=level.visual_tiles.keys().filter(|&&t|tile_visible(t,view)).min_by_key(|&&t|region_distance(t,center)){
+        let wx=tile.0 as f64*64.;let wz=tile.1 as f64*64.;
+        let [rx,ry,w,h]=view.area;let a=[rx+w/2.+((wx-view.center[0])/view.scale)as f32,ry+h/2.+((wz-view.center[1])/view.scale)as f32,(64./view.scale)as f32,(64./view.scale)as f32];
+        let mut fallback=Vec::new();filled=render_complete_chunks(level,a,[wx+32.,wz+32.],view.scale,view.mode,&mut fallback);fallback.truncate(1500);batch.extend(fallback);
+    }
+ }
+ filled
+}
+pub(crate) fn texture_tick(host:&mut dyn ClientHost){
+ if !host.playing()||!is_open(host){*lock(&TEXTURE_VIEW)=None;return}
+ let Some(view)=lock(&TEXTURE_VIEW).clone()else{return};
+ if !world_ready(host)||!view_ready(host)||host.hook_budget_remaining().is_some_and(|ms|ms<30){return}
+ let mut st=lock(&STATE);if st.world_key!=view.archive||view_dim_of(&st)!=view.dim{return}
+ if !view.dragging&&!export::active()&&cell_count(&st)<=MAX_RAM_CELLS&&dirty_pixels(&st.caches)<BACKPRESSURE_CELLS{
+    if let Some(cache)=st.caches.get_mut(&view.dim){
+        let _=restore_view(host,&view.archive,&view.dim,cache,view.layer,view.center[0],view.center[1],view.scale,view.area[2].ceil()as i32,view.area[3].ceil()as i32,view.frame,1);
+    }
+ }
+ let Some(level)=st.caches.get(&view.dim).and_then(|c|c.levels.get(&view.layer))else{return};
+ let now=host.millis();let mut cache=lock(&TEXTURES);if now<cache.retry_after{return}
+ let mut candidates:Vec<_>=level.visual_tiles.iter().filter(|(t,_)|tile_visible(**t,&view)).map(|(&tile,&rev)|(TextureKey{generation:level.generation,tile,mode:view.mode},rev)).collect();
+ let center=tile_of((view.center[0].floor()as i32,view.center[1].floor()as i32));
+ candidates.sort_unstable_by_key(|(k,_)|region_distance(k.tile,center));
+ candidates.truncate(TILE_TEXTURE_SLOTS);
+ let mut uploaded=0;
+ for (key,rev)in candidates{
+    if uploaded>=2||host.millis().saturating_sub(now)>=5||host.hook_budget_remaining().is_some_and(|ms|ms<20){break}
+    let existing=cache.slots.iter().position(|s|s.key==Some(key));
+    if existing.is_some_and(|i|cache.slots[i].revision==rev)||cache.empty.get(&key)==Some(&rev){continue}
+    let (pixels,filled)=tile_image(level,key.tile,key.mode);
+    if filled==0{if cache.empty.len()>512{cache.empty.clear();}cache.empty.insert(key,rev);if let Some(i)=existing{cache.slots[i].key=None;}continue}
+    uploaded+=1;
+    let i=existing.or_else(||cache.slots.iter().position(|s|s.key.is_none())).unwrap_or_else(||{
+        if cache.slots.len()<TILE_TEXTURE_SLOTS{cache.slots.push(TextureSlot{key:None,revision:0,created:false,used:0,filled:0});cache.slots.len()-1}
+        else{cache.slots.iter().enumerate().min_by_key(|(_,s)|s.used).map(|(i,_)|i).unwrap_or(0)}
+    });
+    let id=texture_id(i);
+    let result=if cache.slots[i].created{host.update_dynamic_texture(&id,TILE_EDGE as u32,TILE_EDGE as u32,&pixels)}
+        else{host.create_dynamic_texture(&id,TILE_EDGE as u32,TILE_EDGE as u32,&pixels)};
+    // Reattachment or reload may retain a name or drop a handle.
+    let result=match result{Err(mod_api::DynamicTextureError::NameTaken)=>host.update_dynamic_texture(&id,TILE_EDGE as u32,TILE_EDGE as u32,&pixels),Err(mod_api::DynamicTextureError::Unknown)=>host.create_dynamic_texture(&id,TILE_EDGE as u32,TILE_EDGE as u32,&pixels),other=>other};
+    if result.is_ok(){cache.slots[i]=TextureSlot{key:Some(key),revision:rev,created:true,used:view.frame,filled};cache.failures=0;cache.empty.remove(&key);}
+    else{cache.retry_after=now+1000;cache.failures=cache.failures.saturating_add(1);break}
+ }
+}
+#[test]fn tile_textures_are_exact_black_until_whole_chunk_is_recorded(){
+ let mut l=Level::new();let layer=(1,0,0);let tile=(-1,0);
+ for z in 0..16{for x in -16..0{if (x,z)!=(-1,15){insert_cell_inner(&mut l,layer,(x,z),Cell{color:0xff88aa11,..Cell::default()},false);}}}
+ let (a,n)=tile_image(&l,tile,0);assert_eq!(n,0);assert!(a.chunks_exact(4).all(|p|p==[0,0,0,255]));
+ let rev=l.visual_tiles[&tile];insert_cell_inner(&mut l,layer,(-1,15),Cell::empty_at(0),false);
+ assert!(l.visual_tiles[&tile]>rev);let (b,n)=tile_image(&l,tile,0);assert_eq!(n,255);
+ assert_eq!(&b[..4],&[0,0,0,255]);assert_ne!(&b[(48*4)..(49*4)],&[0,0,0,255]);
+}
+#[test]fn historical_map_uses_one_sprite_per_region_and_drag_reuses_ids(){
+ let mut l=Level::new();let mut cache=lock(&TEXTURES);*cache=TextureCache::default();
+ for x in -3..4{for z in -3..4{let tile=(x,z);l.visual_tiles.insert(tile,1);
+ cache.slots.push(TextureSlot{key:Some(TextureKey{generation:l.generation,tile,mode:0}),revision:1,created:true,used:0,filled:TILE_CELLS});}}
+ drop(cache);
+ let mut view=TextureView{archive:"test".into(),dim:"d".into(),layer:(1,0,0),center:[0.,0.],area:[0.,0.,800.,600.],scale:1.,mode:0,dragging:false,frame:1};
+ let mut a=Vec::new();assert_eq!(draw_texture_tiles(&l,&view,&mut a),49*TILE_CELLS);assert_eq!(a.len(),49);
+ view.center=[8.,5.];view.dragging=true;view.frame+=1;let mut b=Vec::new();assert_eq!(draw_texture_tiles(&l,&view,&mut b),49*TILE_CELLS);assert_eq!(b.len(),49);
+ for (a,b)in a.iter().zip(&b){if let(GuiDraw::Sprite{sprite:ia,x:xa,y:ya,w:wa,h:ha,..},GuiDraw::Sprite{sprite:ib,x:xb,y:yb,w:wb,h:hb,..})=(a,b){assert_eq!(ia,ib);assert_eq!((*xa-*xb,*ya-*yb), (8,5));assert_eq!((*wa,*ha),(*wb,*hb));}else{panic!("terrain is not sprite")}}
+ *lock(&TEXTURES)=TextureCache::default();
+}
 fn render_stride(_area:[f32;4],scale:f64)->i32{
     // Never merge several blocks while the map is at one block per
     // display pixel or closer. Coarser views only sample pixels that
@@ -3419,7 +3366,11 @@ fn insert_cell_inner(level: &mut Level, layer: LevelKey, key: (i32, i32), mut ce
             let shaded=shade_color(color,shade);changed|=other.shaded!=shaded;other.shaded=shaded;
         }
     }
-    if changed{level.revision=level.revision.wrapping_add(1);}
+    if changed{level.revision=level.revision.wrapping_add(1);
+        let revision=level.revision;
+        if cell.recorded(){level.visual_tiles.insert(tile_of(key),revision);}
+        for neighbour in [(key.0,key.1+1),(key.0+1,key.1)]{if recorded_sample(level,neighbour){level.visual_tiles.insert(tile_of(neighbour),revision);}}
+    }
 }
 
 /// 明暗：北、西两个邻格的高差 + 高度哈希的伪随机微扰（网格下标作键，邻格就是 ±1）。
@@ -5480,6 +5431,7 @@ fn evict_clean_regions(level:&mut Level,remove:&HashSet<(i32,i32)>){
  level.cells.retain(|&k,_|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
  level.legacy_cells.retain(|&k|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
  level.disk_seen.retain(|t|!remove.contains(t)||level.dirty_tiles.contains(t));
+ level.visual_tiles.retain(|t,_|!remove.contains(t)||level.dirty_tiles.contains(t));
  if level.cells.len()!=old{level.revision=level.revision.wrapping_add(1);level.pending.clear();level.cursor=0;level.built_cols=-1;}
 }
 fn region_distance(a:(i32,i32),b:(i32,i32))->i128{
@@ -5583,8 +5535,8 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  // journal bounds new queries to the chunks the client really holds.
  let max_span=((render_chunk_radius(host.graphics_options().render_distance)*2+1)*16/q.max(1)).max(1);
  let span=max_span.min(if key.1==CAVE_FLOOR||cave{80}else{272});
- let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,span,span,frame,2);
- if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,span,span,frame,false);}
+ let _=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,span,span,frame,1);
+ if explore{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,span,span,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
  // explored world. Only ask the host about already loaded chunks.
  if refresh{

@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.14"
-description = "0.27.14：根据原版实体模型正面UV绘制真实生物头像，匹配原版纹理与眼睛覆盖层。"
+version = "0.27.15"
+description = "0.27.15：新采集范围最大4区块，历史地形使用缓存纹理并在客户端tick分批加载。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "ab1a439752a75380c8e2c900fa0340ddf833c14e62445b456f509aff850514a952d5473da8aac45cedf0c99741a468d7cf473cb9df0d7ff1d90f8889341cf531"
+sha512 = "cc7fa8e5ab05f4db2f7f306e450ce5f42a39567abf43ebad66f0e8574abd4c38ca70eeda094dd8d07d0975e8ef711a41b016f3b0e8fe1f07c5b3f0840935d419"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
