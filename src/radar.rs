@@ -143,7 +143,11 @@ fn faces(part:&ModelPart,offset:[f32;3],out:&mut Vec<Face>){
 }
 fn model_faces(root:&ModelPart,kind:&str)->Option<(Vec<Face>,[f32;4])>{
  let mut f=Vec::new();
- if let Some((parent,head))=find_head(root){
+ if kind=="minecraft:magma_cube"{
+    // Unlike slime, the original magma cube has eight stacked cube0..7
+    // layers and an inside_cube core, not a single head. Use their actual UVs.
+    faces(root,[0.;3],&mut f);
+ }else if let Some((parent,head))=find_head(root){
     faces(head,[0.;3],&mut f);
     for (name,part) in parent.children(){if matches!(name,"hat"|"headwear"|"ear_left"|"ear_right"|"nose"|"beak"|"red_thing"){
         faces(part,[part.x-head.x,part.y-head.y,part.z-head.z],&mut f);
@@ -230,12 +234,20 @@ pub(crate) fn fits(center:[f32;2],rect:[f32;4],round:bool,half:f32)->bool{
  assert!(matches!(draws[0],GuiDraw::Texture{uv:[16.,16.],src:[16,16],w:8,h:8,..}));
  assert_eq!(model("minecraft:mooshroom").unwrap().1[0],"cow/mooshroom_red");
  assert_eq!(model("minecraft:witch").unwrap().1[0],"witch/witch");
+ let cube=ModelPart::new(vec![front],vec![],PartPose::ZERO);
+ let magma=ModelPart::new(vec![],vec![("cube0".into(),cube.clone()),("cube1".into(),cube)],PartPose::ZERO);
+ let (faces,bounds)=model_faces(&magma,"minecraft:magma_cube").unwrap();
+ assert_eq!(faces.len(),2);
+ let (layer,paths)=model("minecraft:magma_cube").unwrap();assert_eq!(layer,"minecraft:magma_cube#main");assert_eq!(paths[0],"slime/magmacube");
+ let icon=Icon{images:vec![Image{id:Identifier::parse("minecraft:textures/entity/slime/magmacube.png").unwrap(),tex:[64,32]}],faces,bounds};
+ let mut magma_draws=vec![];push_icon(&mut magma_draws,&icon,[20.,20.],8,0xffffffff);
+ assert_eq!(magma_draws.len(),2);assert!(magma_draws.iter().all(|d|matches!(d,GuiDraw::Texture{id,..} if id.to_string()=="minecraft:textures/entity/slime/magmacube.png")));
  assert!(model("other:zombie").is_none());assert!(model("minecraft:player").is_none());
  assert!(fits([50.,50.],[0.,0.,100.,100.],true,5.));assert!(!fits([6.,6.],[0.,0.,100.,100.],true,5.));
 }
 use mod_api::{ConfigFileError,ConfigPath,DrawContext,Text};
 const SPECIES:&[(&str,&str)]=&[
-("player","玩家"),("zombie","僵尸"),("husk","尸壳"),("drowned","溺尸"),("skeleton","骷髅"),("stray","流浪者"),("bogged","沼骸"),("wither_skeleton","凋灵骷髅"),("creeper","苦力怕"),("enderman","末影人"),("villager","村民"),("zombie_villager","僵尸村民"),("witch","女巫"),("pillager","掠夺者"),("vindicator","卫道士"),("evoker","唤魔者"),("wandering_trader","流浪商人"),("pig","猪"),("cow","牛"),("mooshroom","哞菇"),("sheep","羊"),("chicken","鸡"),("spider","蜘蛛"),("cave_spider","洞穴蜘蛛"),("blaze","烈焰人"),("slime","史莱姆"),("iron_golem","铁傀儡"),("snow_golem","雪傀儡"),("horse","马"),("wolf","狼"),("cat","猫"),("rabbit","兔子"),("fox","狐狸"),("bat","蝙蝠"),("phantom","幻翼"),("warden","监守者"),("item","掉落物")];
+("player","玩家"),("zombie","僵尸"),("husk","尸壳"),("drowned","溺尸"),("skeleton","骷髅"),("stray","流浪者"),("bogged","沼骸"),("wither_skeleton","凋灵骷髅"),("creeper","苦力怕"),("enderman","末影人"),("villager","村民"),("zombie_villager","僵尸村民"),("witch","女巫"),("pillager","掠夺者"),("vindicator","卫道士"),("evoker","唤魔者"),("wandering_trader","流浪商人"),("pig","猪"),("cow","牛"),("mooshroom","哞菇"),("sheep","羊"),("chicken","鸡"),("spider","蜘蛛"),("cave_spider","洞穴蜘蛛"),("blaze","烈焰人"),("slime","史莱姆"),("magma_cube","岩浆怪"),("iron_golem","铁傀儡"),("snow_golem","雪傀儡"),("horse","马"),("wolf","狼"),("cat","猫"),("rabbit","兔子"),("fox","狐狸"),("bat","蝙蝠"),("phantom","幻翼"),("warden","监守者"),("item","掉落物")];
 #[derive(Clone,Debug)]pub(crate) struct Filter{pub(crate) surface_only:bool,groups:u8,types:HashMap<String,bool>}
 impl Default for Filter{fn default()->Self{Self{surface_only:true,groups:7,types:HashMap::new()}}}
 impl Filter{

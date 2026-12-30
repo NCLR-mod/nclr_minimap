@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.17"
-description = "0.27.17：恢复0.27.14实机可用的地图绘制和屏幕内分批恢复、采集。限制4区块，兼容已有存档。"
+version = "0.27.18"
+description = "0.27.18：修复岩浆怪原版分段头像及洞穴地面真实取样；保留稳定地表地图与4区块采集。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "48a850556d907c1d9fd38cf6cb8a823fc9de23ab013e3578a95029c0d9221848e7e1fb42a1701ce7274aa5bd5c105c67c17dcb9dd09fe5403e9943ba06469de9"
+sha512 = "31217500b7383c6dec4dbcbe9b03fab156131f93623826acd1c2c9e1a72a75368f777ac19bab9fa2925ca08966955a588ea762aacde79d540b77867e03455a64"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

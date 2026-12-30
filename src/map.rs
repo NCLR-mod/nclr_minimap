@@ -273,6 +273,7 @@ struct Level {
     used: u64,
     /// 洞穴带采样用的"玩家高度"（换高度换了一截就得把探空的格子重来）。
     band_y: i32,
+    cave_repair_cursor:usize,
     /// 上次重排队列是第几帧（0.8.2：拖动时用它限流，别每一帧都重排）。
     repack: u64,
 }
@@ -299,6 +300,7 @@ impl Level {
             missing_at: [f64::MIN; 2],
             used: 0,
             band_y: i32::MIN,
+            cave_repair_cursor:0,
             repack: 0,
         }
     }
@@ -365,7 +367,7 @@ impl CaveView {
     fn for_dim(dim:&str)->Self {Self{mode:if roofed(dim){CAVE_FLOOR}else{0},y:64,auto:true}}
     fn observe(&mut self,player_y:Option<f64>){
         if self.mode!=0 && self.auto {
-            if let Some(y)=player_y.filter(|v|v.is_finite()){self.y=snap_auto_y(y);}
+            if let Some(y)=player_y.filter(|v|v.is_finite()){self.y=if self.mode==CAVE_FLOOR{snap_cave_y(y)}else{snap_auto_y(y)};}
         }
     }
     fn key(self,q:i32)->LevelKey{layer_key(q,self.mode,self.y)}
@@ -930,7 +932,14 @@ pub(crate) fn scan_markers(host: &dyn ClientHost) {
         for (i,nearby) in nearby.into_iter().enumerate(){
             if markers.len()>=64||host.hook_budget_remaining().is_some_and(|ms|ms<25){break}
             if nearby.position.iter().any(|x|!x.is_finite()){continue}
-            let id=nearby.kind;
+            let mut id=nearby.kind;
+            // Some engine snapshots alias the two cuboid mobs. Prefer the
+            // actual entity kind for just these two species, not a guessed skin.
+            if matches!(id.as_str(),"minecraft:slime"|"minecraft:magma_cube"){
+                if let Some(actual)=host.entity(nearby.id).and_then(|e|e.kind(host)).map(|k|k.id(host)){
+                    if matches!(actual.as_str(),"minecraft:slime"|"minecraft:magma_cube"){id=actual;}
+                }
+            }
             let Some(kind)=crate::radar::group(host,nearby.id,&id)else{continue};
             crate::radar::remember(&id);
             if !filter.allows(&id,kind)||filter.surface_only&&!crate::radar::on_surface(nearby.position[1],heights.as_ref().and_then(|v|v[i])){continue}
@@ -1340,6 +1349,10 @@ fn snap_auto_y(y: f64) -> i32 {
     ((base + 4).div_euclid(8) * 8).clamp(MIN_LAYER_Y, MAX_LAYER_Y)
 }
 
+fn snap_cave_y(y:f64)->i32{
+    let base=(y.floor() as i32).clamp(MIN_LAYER_Y,MAX_LAYER_Y);
+    ((base+2).div_euclid(4)*4).clamp(MIN_LAYER_Y,MAX_LAYER_Y)
+}
 fn view_cave(st:&Maps)->CaveView{
     let dim=view_dim_of(st);
     st.caches.get(&dim).map_or_else(||CaveView::for_dim(&dim),|c|c.cave)
@@ -1349,7 +1362,8 @@ fn view_cave_mut(st:&mut Maps)->&mut CaveView{
     &mut st.caches.entry(dim.clone()).or_insert_with(||DimCache::for_dim(&dim)).cave
 }
 fn local_y_for(host:&dyn ClientHost,dim:&str)->Option<f64>{
-    host.camera().filter(|c|c.dimension==dim).map(|c|c.position[1])
+    host.camera().filter(|c|c.dimension==dim).and_then(|c|
+        host.local_player().and_then(|p|p.entity().position(host)).map(|p|p[1]).or(Some(c.position[1])))
 }
 fn toggle_layer(host: &dyn ClientHost) {
     let mut st=lock(&STATE);
@@ -2182,7 +2196,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     // the last selected height even if another dimension is being explored.
     let cave={
         let cache=st.caches.get_mut(&view_dim).unwrap();
-        cache.cave.observe(live.then_some(cam[1]));
+        cache.cave.observe(if live{local_y_for(host,&view_dim)}else{None});
         cache.cave
     };
 
@@ -2855,7 +2869,7 @@ fn scan(
         let relaxed = far || (touched && level.remaining() == 0);
         let too_soon = dragging && frame.wrapping_sub(level.repack) < 4;
         if forced || (relaxed && !too_soon) {
-            if roster_changed{level.clear_missing();}
+            if roster_changed{level.clear_missing();if level.built_limit!=Some(scope){level.cave_repair_cursor=0;}}
             rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame,Some(&roster));
             level.built_roster=roster_rev;level.built_limit=Some(scope);
             level.built_ms=now;
@@ -2901,6 +2915,13 @@ fn scan(
     let processed=acquisition_advance(&offsets,processed,asked);
     let Some(level)=cache.levels.get_mut(&key)else{return(0,0)};
     level.cursor=level.cursor.saturating_add(processed).min(level.pending.len());
+    // Revisit old cave observations in the live player chunk after the
+    // acquisition pass, without deleting or relabelling any archived region.
+    if key.1==CAVE_FLOOR&&frame%4==0&&host.hook_budget_remaining().is_none_or(|ms|ms>=20)
+        &&roster.contains(&player_chunk){
+        let repair=cave_repair_batch(level,player_chunk);
+        if !repair.is_empty(){probe_cave_floor(level,host,world,key,&repair);}
+    }
     if level.cells.len() > MAX_CELLS_PER_LEVEL {
         trim_tiles(level,grid(cx,q),grid(cz,q));
     }
@@ -2951,6 +2972,26 @@ fn plan_acquisition_live(level:&mut Level,budget:usize,q:i32,loaded:Option<&Hash
         ask.push(k);offsets.push(i);processed=i+1;
     }
     (ask,offsets,processed)
+}
+fn cave_repair_batch(level:&mut Level,chunk:(i32,i32))->Vec<(i32,i32)>{
+    let mut out=Vec::new();
+    for _ in 0..CAVE_FLOOR_SCAN{
+        let i=level.cave_repair_cursor%256;level.cave_repair_cursor=(i+1)%256;
+        let p=(chunk.0*16+(i%16)as i32,chunk.1*16+(i/16)as i32);
+        if recorded_sample(level,p)&&level.disk_seen.contains(&tile_of(p)){out.push(p);}
+    }
+    out
+}
+#[test]fn cave_repair_revisits_only_known_disk_checked_cells_in_player_chunk(){
+    let mut l=Level::new();let chunk=(-1,2);let start=(-16,32);
+    l.cells.insert(start,Cell::empty_at(20));
+    l.cells.insert((-15,32),Cell{color:0x123456,..Cell::default()});
+    l.cells.insert((0,32),Cell::empty_at(20));
+    assert!(cave_repair_batch(&mut l,chunk).is_empty());
+    l.cave_repair_cursor=0;l.disk_seen.insert(tile_of(start));
+    assert_eq!(cave_repair_batch(&mut l,chunk),vec![start,(-15,32)]);
+    assert_eq!(l.cave_repair_cursor,CAVE_FLOOR_SCAN);
+    assert!(l.cells.contains_key(&(0,32)));assert_eq!(l.cells.len(),3);
 }
 fn acquisition_advance(offsets:&[usize],processed:usize,asked:usize)->usize{
     offsets.get(asked).copied().unwrap_or(processed)
@@ -3316,13 +3357,17 @@ fn is_air_name(name:&str)->bool{
 }
 /// Top-to-bottom search for the first coloured floor below open air.
 /// A missing/unloaded state before that floor is not proof of an empty cave.
+#[cfg(test)]
 fn projected_floor(start:i32, voxels:impl IntoIterator<Item=Option<CaveVoxel>>)->Result<Option<(u32,i32)>,()>{
+    projected_floor_at(start,start,voxels)
+}
+fn projected_floor_at(start:i32,max_floor:i32,voxels:impl IntoIterator<Item=Option<CaveVoxel>>)->Result<Option<(u32,i32)>,()>{
     let mut exposed=false;
     for (i,voxel) in voxels.into_iter().enumerate(){
         match voxel.ok_or(())?{
             CaveVoxel::Air=>exposed=true,
             CaveVoxel::Block(rgb)=>{
-                if exposed&&rgb!=0{return Ok(Some((rgb,start-i as i32)))}
+                if exposed&&rgb!=0&&start-i as i32<=max_floor{return Ok(Some((rgb,start-i as i32)))}
                 exposed=false;
             }
         }
@@ -3355,26 +3400,39 @@ fn probe_cave_floor(level:&mut Level,host:&dyn ClientHost,world:&LevelRef,key:Le
     for &(gx,gz) in need {
         for yy in (stop..=start).rev(){positions.push([gx*q,yy,gz*q]);}
     }
-    let Some(raw)=host.client_block_states(&positions)else{mark_cave_missing(level,need);return};
-    if raw.len()!=positions.len(){mark_cave_missing(level,need);return}
+    let raw=host.client_block_states(&positions).filter(|r|r.len()==positions.len());
+    // Older client builds may lack the batch operation. The per-level read
+    // remains authoritative and does not generate chunks. Limit to the same
+    // bounded positions and never interpret a failed read as air.
     let states=host.block_states();
     // Resolve each distinct id just once in this bounded batch.
     let mut palette:HashMap<u32,Option<CaveVoxel>>=HashMap::new();
-    for (&k,ids) in need.iter().zip(raw.chunks_exact(span)){
-        let voxels=ids.iter().map(|id|id.and_then(|id|*palette.entry(id).or_insert_with(||{
-            let state=host.block_state_from_id(id)?;
+    for (index,&k) in need.iter().enumerate(){
+        let p0=index*span;
+        let decode=|state:BlockState|{
             let rgb=map_rgb(&states,state);
             if rgb!=0{Some(CaveVoxel::Block(rgb))}
             else {Some(if is_air_name(&host.block_state_string(state)?){CaveVoxel::Air}else{CaveVoxel::Block(0)})}
-        })));
-        let cell=match projected_floor(start,voxels){
+        };
+        let voxels=(0..span).map(|i|{
+            if let Some(ids)=raw.as_ref(){
+                ids[p0+i].and_then(|id|*palette.entry(id).or_insert_with(||decode(host.block_state_from_id(id)?)))
+            }else{
+                let pos=positions[p0+i];
+                if !world.is_loaded(host,pos){return None}
+                world.block_state(host,pos).and_then(decode)
+            }
+        });
+        let cell=match projected_floor_at(start,y.saturating_add(1),voxels){
             Err(())=>{mark_cave_missing(level,&[k]);continue}
             Ok(None)=>Cell::empty_at(y),
             Ok(Some((color,floor)))=>{
                 let top=floor+1;
                 let pos=[k.0*q,top,k.1*q];
-                let Some(sky)=world.brightness(host,LightLayer::Sky,pos)else{mark_cave_missing(level,&[k]);continue};
-                let Some(block)=world.brightness(host,LightLayer::Block,pos)else{mark_cave_missing(level,&[k]);continue};
+                // Optional client light queries must not veto a genuine block
+                // reading (especially in the Nether, where skylight is absent).
+                let sky=world.brightness(host,LightLayer::Sky,pos).unwrap_or(0);
+                let block=world.brightness(host,LightLayer::Block,pos).unwrap_or(0);
                 let biome=world.client_biome(host,pos).map_or(0,|b|biome_color(&b));
                 Cell{y:floor,top,color,biome,sky_light:sky.clamp(0,15) as u8,block_light:block.clamp(0,15) as u8,..Cell::default()}
             }
@@ -5804,6 +5862,8 @@ mod archive_transaction_tests {
   use CaveVoxel::*;
   assert_eq!(projected_floor(10,[Some(Block(1)),Some(Block(1)),Some(Air),Some(Air),Some(Block(42))]),Ok(Some((42,6))));
   assert_eq!(projected_floor(10,[Some(Block(1)),Some(Block(2))]),Ok(None));
+  assert_eq!(projected_floor_at(10,7,[Some(Air),Some(Block(99)),Some(Block(99)),Some(Air),Some(Air),Some(Block(42))]),Ok(Some((42,5))));
+  assert_eq!(snap_cave_y(-23.),-24);assert_eq!(snap_cave_y(34.),36);
   assert_eq!(projected_floor(10,[Some(Air),Some(Block(0)),Some(Block(42))]),Ok(None));
   assert_eq!(projected_floor(10,[Some(Air),None,Some(Block(42))]),Err(()));
   assert_eq!(projected_floor(-10,[Some(Air),Some(Block(42)),None]),Ok(Some((42,-11))));
