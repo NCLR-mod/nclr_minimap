@@ -42,12 +42,12 @@
 mod export;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    BlockState, BlockStates, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
+    BlockState, BlockStates, ChunkDeltaCursor, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
     HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
@@ -70,16 +70,19 @@ pub(crate) const MAP_SCREEN: &str = "nclr_minimap:map";
 /// 除了把这个数字降下来，下面还加了按时间分批（`SCAN_CHUNK` / `SCAN_MS`）兜底。
 /// 0.8.2：256 → 128。0.8.1 的日志里又在拖动地图时撞穿了同一条 100ms 线，
 /// 一帧问的列数直接减半。
-const SCAN_PER_FRAME: usize = 128;
+// 0.27.11 uses the native batch map-colour API instead of per-column block RPCs.
+const SCAN_PER_FRAME: usize = 512;
+const CAVE_SCAN_PER_FRAME:usize=64;
 /// 单帧最多检查多少个待采样格，实际宿主查询另有限额。
-const PENDING_PER_FRAME: usize = 512;
+const PENDING_PER_FRAME: usize = 2048;
 /// 队列重排的那一帧少问宿主一点，别把 100ms 的预算吃满。
-const SCAN_ON_REBUILD: usize = 32;
+const SCAN_ON_REBUILD: usize = 96;
 /// 问宿主时一批多少列：批与批之间看一次 `host.millis()`，超时就把剩下的留到下一帧。
-const SCAN_CHUNK: usize = 16;
+const SCAN_CHUNK: usize = 128;
 /// 一帧里问宿主最多花多少毫秒。引擎只给 100ms，这里只用 5ms
 /// （0.8.2 从 8 降回来：拖动时还要留预算给重排和贴图，铺满慢一点没关系）。
-const SCAN_MS: u64 = 5;
+const SCAN_MS: u64 = 8;
+const CAVE_SCAN_MS:u64=5;
 /// 区块没加载的列：每这么多帧再试一批。
 const RETRY_EVERY: u64 = 20;
 /// 每次试多少列。
@@ -256,6 +259,8 @@ struct Level {
     built_rows: i32,
     built_step: f64,
     built_q: i32,
+    built_roster:u64,
+    built_ms:u64,
     /// 探过但区块还没加载的网格点：隔一阵再试。
     missing: HashSet<(i32, i32)>,
     missing_queue: VecDeque<(i32,i32)>,
@@ -283,6 +288,8 @@ impl Level {
             built_rows: -1,
             built_step: 0.0,
             built_q: -1,
+            built_roster:u64::MAX,
+            built_ms:0,
             missing: HashSet::new(),
             missing_queue: VecDeque::new(),
             missing_at: [f64::MIN; 2],
@@ -364,7 +371,41 @@ impl CaveView {
 }
 
 /// 一个维度的地图缓存：每个（采样间距, 层级）一份，缩放和换层都不用重新采。
+struct ChunkRoster {
+    cursor:Option<ChunkDeltaCursor>,
+    loaded:Option<Arc<HashSet<(i32,i32)>>>,
+    revision:u64,
+    last_poll:Option<u64>,
+}
+impl ChunkRoster {
+    fn new()->Self{Self{cursor:None,loaded:None,revision:0,last_poll:None}}
+    fn update(&mut self,host:&dyn ClientHost,world:&LevelRef,now:u64){
+        if self.last_poll.is_some_and(|t|now.saturating_sub(t)<100){return}
+        self.last_poll=Some(now);
+        let Some(delta)=host.level_chunk_deltas(*world,self.cursor)else{
+            self.cursor=None;
+            if self.loaded.take().is_some(){self.revision=self.revision.wrapping_add(1);}
+            return
+        };
+        self.cursor=Some(delta.cursor);
+        let mut changed=false;
+        if delta.full||self.loaded.is_none(){
+            let loaded:HashSet<_>=delta.changes.iter().filter(|c|c.loaded).map(|c|(c.pos[0],c.pos[1])).collect();
+            changed=self.loaded.as_ref().is_none_or(|old|old.as_ref()!=&loaded);
+            self.loaded=Some(Arc::new(loaded));
+        }else if !delta.changes.is_empty(){
+            let loaded=Arc::make_mut(self.loaded.as_mut().unwrap());
+            for c in delta.changes{
+                let k=(c.pos[0],c.pos[1]);
+                changed|=if c.loaded{loaded.insert(k)}else{loaded.remove(&k)};
+            }
+        }
+        if changed{self.revision=self.revision.wrapping_add(1);}
+    }
+}
+
 struct DimCache {
+    roster:ChunkRoster,
     /// 缓存层。
     levels: HashMap<LevelKey, Level>,
     cave:CaveView,
@@ -385,6 +426,7 @@ impl DimCache {
     fn for_dim(dim:&str)->Self {
         Self {
             levels: HashMap::new(),
+            roster:ChunkRoster::new(),
             cave:CaveView::for_dim(dim),
             q: 1,
             center_x: 0.0,
@@ -994,7 +1036,7 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
         scan_markers(host);
     }
     let cfg=cfg::cfg();
-    if cfg.map&&ticks%4==0&&!export::active()&&(cfg.record_new||cfg.record_existing) {
+    if cfg.map&&ticks%2==0&&!export::active()&&(cfg.record_new||cfg.record_existing) {
         // Keep recording the actual explored dimension while browsing an
         // offline dimension; avoid duplicating the live render scan. The
         // bounded refresh of known cells can still run while the map is open.
@@ -1006,7 +1048,7 @@ pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
 /// Original independent policies for acquiring unknown and refreshing known
 /// map samples. The live fullscreen renderer owns its exploration pass.
 fn recording_work(new:bool,existing:bool,live_map:bool,ticks:u32)->(bool,bool){
- (new&&!live_map&&ticks%4==0,existing&&ticks%20==4)
+ (new&&!live_map&&ticks%2==0,existing&&ticks%20==4)
 }
 fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_some_and(Cell::recorded)}
 #[test]fn known_sample_cannot_enter_acquisition_after_disk_restore(){
@@ -1029,6 +1071,7 @@ fn recorded_sample(level:&Level,key:(i32,i32))->bool{level.cells.get(&key).is_so
  assert_eq!(recording_work(false,false,false,4),(false,false));
  assert_eq!(recording_work(true,true,true,4),(false,true));
  assert_eq!(recording_work(true,true,false,8),(true,false));
+ assert_eq!(recording_work(true,true,false,6),(true,false));
  assert_eq!(recording_work(false,true,false,8),(false,false));
 }
 
@@ -2867,6 +2910,12 @@ fn scan(
     } else {
         None
     };
+    // Use the actual client chunk journal. Unloaded terrain is never treated
+    // as newly explored, and newly received chunks immediately become eligible.
+    let now=host.millis();
+    cache.roster.update(host,world,now);
+    let roster=cache.roster.loaded.clone();
+    let roster_rev=cache.roster.revision;
     // 1) 必要时重排队列。
     // 洞穴带挪了高度：旧的"探空"结论作废（`shift_band` 顺手把探空的格子删掉）。
     let reband = match band {
@@ -2896,11 +2945,16 @@ fn scan(
         // 0.8.2：手指拖地图时 `far` 几乎每帧都成立，而重排一次要按圈生成十几万个格子。
         // 拖动中只允许每 4 帧重排一次（缩放、换层这类 resized/reband 不受限），
         // 否则一秒钟会重排六十次，直接把 100 ms 的钩子预算撞穿（0.8.1 就是这样崩的）。
-        let forced = resized || reband;
+        let roster_changed=level.built_roster!=roster_rev;
+        let journal_repack=roster_changed&&(level.remaining()==0||now.saturating_sub(level.built_ms)>=250);
+        let forced = resized || reband || journal_repack;
         let relaxed = far || (touched && level.remaining() == 0);
         let too_soon = dragging && frame.wrapping_sub(level.repack) < 4;
         if forced || (relaxed && !too_soon) {
-            rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame);
+            if roster_changed{level.clear_missing();}
+            rebuild_pending(level, q, cam_x, cam_z, cx, cz, step, cols, rows, frame,roster.as_deref());
+            level.built_roster=roster_rev;
+            level.built_ms=now;
             true
         } else {
             false
@@ -2909,15 +2963,16 @@ fn scan(
     // 2) Retry unloaded cells fairly; failures return to the tail.
     if frame % RETRY_EVERY == 0 {
         if let Some(level)=cache.levels.get_mut(&key) {
-            let retry=level.take_missing(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND});
+            let mut retry=level.take_missing(if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{RETRY_PER_ROUND});
+            if let Some(loaded)=roster.as_deref(){retry.retain(|&k|sample_loaded(k,q,loaded));}
             if !retry.is_empty(){probe_host(level,host,world,key,&retry,band);}
         }
     }
     // 3) Only genuine samples of this resolution enter its archive.
     // Other resolutions are a display fallback, never a new observation.
-    let budget=if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
+    let budget=if key.1==CAVE_FLOOR||cave{CAVE_SCAN_PER_FRAME}else if rebuilt{SCAN_ON_REBUILD}else{SCAN_PER_FRAME};
     let (ask,offsets,processed)=cache.levels.get_mut(&key).map_or_else(
-        ||(Vec::new(),Vec::new(),0),|level|plan_acquisition(level,budget));
+        ||(Vec::new(),Vec::new(),0),|level|plan_acquisition_live(level,budget,q,roster.as_deref()));
     // 3b) 问宿主：分成小批，批与批之间看一次时钟（0.6.1）。
     //     0.6.0 是一次性把 448 列全交给 `client_surface_heights`，再逐列探三格，
     //     大范围加载时一帧就过 100ms（日志第 227 行）。现在每批 16 列、累计 8ms 就停手，
@@ -2927,10 +2982,10 @@ fn scan(
         let start = host.millis();
         if let Some(level) = cache.levels.get_mut(&key) {
             while asked < ask.len() {
-                if asked > 0 && host.millis().saturating_sub(start) >= SCAN_MS {
+                if asked > 0 && host.millis().saturating_sub(start) >= if key.1==CAVE_FLOOR||cave{CAVE_SCAN_MS}else{SCAN_MS} {
                     break;
                 }
-                let end = (asked + if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else{SCAN_CHUNK}).min(ask.len());
+                let end = (asked + if key.1==CAVE_FLOOR{CAVE_FLOOR_SCAN}else if cave{16}else{SCAN_CHUNK}).min(ask.len());
                 probe_host(level, host, world, key, &ask[asked..end], band);
                 asked = end;
             }
@@ -2948,14 +3003,22 @@ fn scan(
     (level.remaining(), level.pending.len())
 }
 
+#[cfg(test)]
 fn plan_acquisition(level:&mut Level,budget:usize)->(Vec<(i32,i32)>,Vec<usize>,usize){
+    plan_acquisition_live(level,budget,1,None)
+}
+fn sample_loaded(k:(i32,i32),q:i32,loaded:&HashSet<(i32,i32)>)->bool{
+    let x=i64::from(k.0)*i64::from(q);let z=i64::from(k.1)*i64::from(q);
+    loaded.contains(&((x.div_euclid(16))as i32,(z.div_euclid(16))as i32))
+}
+fn plan_acquisition_live(level:&mut Level,budget:usize,q:i32,loaded:Option<&HashSet<(i32,i32)>>)->(Vec<(i32,i32)>,Vec<usize>,usize){
     let start=level.cursor.min(level.pending.len());
     let end=start.saturating_add(PENDING_PER_FRAME).min(level.pending.len());
     let mut ask=Vec::with_capacity(budget);
     let mut offsets=Vec::with_capacity(budget);
     let mut processed=0;
     for (i,&k) in level.pending[start..end].iter().enumerate(){
-        if level.cells.contains_key(&k){processed=i+1;continue}
+        if level.cells.contains_key(&k)||loaded.is_some_and(|r|!sample_loaded(k,q,r)){processed=i+1;continue}
         // A missing resident pixel is not a new world pixel until the
         // corresponding persistent region was successfully checked.
         let tile=tile_of(k);
@@ -3009,6 +3072,7 @@ fn rebuild_pending(
     cols: i32,
     rows: i32,
     frame: u64,
+    loaded:Option<&HashSet<(i32,i32)>>,
 ) {
     // 玩家走远了：原先"没加载"的那些列可能已经加载了，全部重新排队。
     if (cam_x - level.missing_at[0]).abs() + (cam_z - level.missing_at[1]).abs() > 24.0 {
@@ -3033,6 +3097,9 @@ fn rebuild_pending(
     if need.capacity() < capacity {
         need.reserve(capacity - need.capacity());
     }
+    if let Some(loaded)=loaded{
+        queue_loaded_chunks(level,loaded,q,(gx_min,gx_max,gz_min,gz_max),(pgx,pgz),&mut need);
+    }else{
     queue_push(level, gx_min, gx_max, gz_min, gz_max, pgx, pgz, &mut need);
     for r in 1..=max_r {
         for gx in (pgx - r)..=(pgx + r) {
@@ -3044,6 +3111,7 @@ fn rebuild_pending(
             queue_push(level, gx_min, gx_max, gz_min, gz_max, pgx + r, gz, &mut need);
         }
     }
+    }
     level.pending = need;
     level.cursor = 0;
     level.built_cx = cx;
@@ -3053,6 +3121,43 @@ fn rebuild_pending(
     level.built_step = step;
     level.built_q = q;
     level.repack = frame;
+}
+
+// Sample only integer grid points whose actual world block lies in a loaded
+// chunk. This works for negative coordinates and non-power-of-two quanta.
+fn queue_loaded_chunks(level:&Level,loaded:&HashSet<(i32,i32)>,q:i32,bounds:(i32,i32,i32,i32),player:(i32,i32),need:&mut Vec<(i32,i32)>){
+    let (xmin,xmax,zmin,zmax)=bounds;let q=i64::from(q.max(1));
+    let ceil_grid=|x:i64|x.div_euclid(q)+i64::from(x.rem_euclid(q)!=0);
+    let mut regions=Vec::new();
+    for &(cx,cz) in loaded{
+        let x=i64::from(cx)*16;let z=i64::from(cz)*16;
+        let a=ceil_grid(x).max(i64::from(xmin));let b=(x+15).div_euclid(q).min(i64::from(xmax));
+        let c=ceil_grid(z).max(i64::from(zmin));let d=(z+15).div_euclid(q).min(i64::from(zmax));
+        if a>b||c>d{continue}
+        let dx=i64::from(player.0).clamp(a,b)-i64::from(player.0);
+        let dz=i64::from(player.1).clamp(c,d)-i64::from(player.1);
+        regions.push((dx*dx+dz*dz,a as i32,b as i32,c as i32,d as i32));
+    }
+    regions.sort_unstable();
+    for (_,a,b,c,d) in regions{
+        for z in c..=d{for x in a..=b{queue_push(level,xmin,xmax,zmin,zmax,x,z,need);}}
+    }
+}
+
+#[test]fn actual_loaded_chunks_queue_signed_exact_grid_only(){
+    let mut l=Level::new();
+    let loaded=HashSet::from([(-1,-1),(0,0),(3,0)]);
+    let q=3;let bounds=(-10,20,-10,10);let mut need=Vec::new();
+    l.cells.insert((0,0),Cell{color:3,..Cell::default()});
+    queue_loaded_chunks(&l,&loaded,q,bounds,(0,0),&mut need);
+    let expected:HashSet<_>=(-10..=20).flat_map(|x|(-10..=10).map(move |z|(x,z))).filter(|&k|k!=(0,0)&&sample_loaded(k,q,&loaded)).collect();
+    assert_eq!(need.iter().copied().collect::<HashSet<_>>(),expected);
+    assert_eq!(need.len(),expected.len());
+    assert!(need.iter().all(|&k|sample_loaded(k,q,&loaded)));
+    assert!(need[..35.min(need.len())].iter().all(|&(x,_)|x<16));
+    l.pending=vec![(0,1),(10,1),(16,1)];
+    for k in l.pending.clone(){l.disk_seen.insert(tile_of(k));}
+    assert_eq!(plan_acquisition_live(&mut l,32,q,Some(&loaded)).0,vec![(0,1),(16,1)]);
 }
 
 /// 视野内、还没采、也没问过"没加载"的网格点才入队。
@@ -3128,6 +3233,13 @@ fn probe_host(
         return;
     }
     let columns: Vec<(i32, i32)> = need.iter().map(|(gx, gz)| (*gx * q, *gz * q)).collect();
+    let native_colors=if mode==0&&band.is_none(){
+        host.client_column_map_colors(&columns,Heightmap::WorldSurface,PROBE as u8,None).ok().filter(|v|v.len()==need.len())
+    }else{None};
+    let slice_states=if mode==1{
+        let positions:Vec<_>=columns.iter().map(|&(x,z)|[x,layer_y,z]).collect();
+        host.client_block_states(&positions).filter(|v|v.len()==need.len())
+    }else{None};
     let Ok(columns) = host.client_surface_columns(&columns, Heightmap::WorldSurface) else {
         for &k in need{level.mark_missing(k);}
         return;
@@ -3139,7 +3251,8 @@ fn probe_host(
     // An air state outside the actual dimension is not a loaded observation.
     let slice_in_bounds=mode==1&&world.height(host).is_some_and(|(min,height)|height>0&&layer_y>=min&&min.checked_add(height).is_some_and(|end|layer_y<end));
     let mut air_states=HashMap::<BlockState,bool>::new();
-    for ((gx, gz), column) in need.iter().zip(columns) {
+    let mut resolved=HashMap::<u32,Option<BlockState>>::new();
+    for (index,((gx, gz), column)) in need.iter().zip(columns).enumerate() {
         let (wx, wz) = (*gx * q, *gz * q);
         let Some(column) = column else {
             // 区块还没加载：记下来，隔一阵再试。
@@ -3149,10 +3262,20 @@ fn probe_host(
         let top = column.height;
         let (color, found) = if mode == 0 {
             // 地表：普通维度从顶面往下探；下界走"玩家脚上皮往下"的洞穴带。
-            column_color(host, world, &states, wx, wz, top, band)
+            if let Some(colors)=native_colors.as_ref(){
+                colors[index].map_or((0,top-1),|(y,rgb)|(rgb,y))
+            }else if band.is_none(){
+                // SurfaceColumn already contains the first state; avoid a
+                // duplicate host read even on engines lacking native colours.
+                let rgb=map_rgb(&states,column.block);
+                if rgb!=0{(rgb,top-1)}else{column_color(host,world,&states,wx,wz,top,band)}
+            }else{column_color(host,world,&states,wx,wz,top,band)}
         } else {
             // Y 层切片：只看这一层这一个方块。空气没地图色 → 这一格是空的（矿洞）。
-            let Some(state)=world.block_state(host,[wx,layer_y,wz]) else {
+            let state=if let Some(ids)=slice_states.as_ref(){
+                ids[index].and_then(|id|*resolved.entry(id).or_insert_with(||host.block_state_from_id(id)))
+            }else{world.block_state(host,[wx,layer_y,wz])};
+            let Some(state)=state else {
                 level.mark_missing((*gx,*gz));continue;
             };
             let color=map_rgb(&states,state);
@@ -5455,8 +5578,11 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
  // Same layer key as the fullscreen renderer. In particular a fixed layer
  // remains fixed; moving in another dimension cannot relabel these samples.
  let cave=roofed(&dim)&&cache.cave.mode==0;
- let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,80,80,frame,2);
- if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,80,80,frame,false);}
+ // Cover a wider actual exploration area while the map is closed. The
+ // journal bounds new queries to the chunks the client really holds.
+ let span=if key.1==CAVE_FLOOR||cave{80}else if q==1{160}else{80};
+ let ready=restore_view(host,&world_key,&dim,cache,key,pos[0],pos[2],q as f64,span,span,frame,2);
+ if explore&&ready{let _=scan(cache,host,&world,key,pos[0],pos[1],pos[2],cave,pos[0],pos[2],q as f64,span,span,frame,false);}
  // Small rotating sample refreshes block changes without invalidating the
  // explored world. Only ask the host about already loaded chunks.
  if refresh{
