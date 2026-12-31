@@ -94,7 +94,7 @@ impl Hooks for MinimapMod {
     /// 模组只在 `render_gui_post` 里叠加路点、坐标和外框；地形采样、区块贴图、
     /// 圆形裁剪、玩家箭头和指北标记都走宿主实现，避免 WASM 侧每帧重建矩形。
     fn minimap(&self, host: &dyn ClientHost, _event: &mut MinimapEvent) -> Option<Minimap> {
-        if !host.playing() {
+        if !host.playing() || map::is_open(host) {
             return None;
         }
         hud::ensure_layout(host);

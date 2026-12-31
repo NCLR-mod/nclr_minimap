@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.21"
-description = "0.27.21：后台区块增量采集、限时分批、存盘错峰；保留原精度和地图档案。"
+version = "0.27.22"
+description = "0.27.22：只记录玩家所在的新区块，世界地图分批绘制和读取历史缓存；保留原精度和地图档案。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
