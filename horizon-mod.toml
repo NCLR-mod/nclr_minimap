@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.20"
-description = "0.27.20：地图连续白线足迹按真实移动距离截断，可设32到256格；保留地表和洞穴地图。"
+version = "0.27.21"
+description = "0.27.21：后台区块增量采集、限时分批、存盘错峰；保留原精度和地图档案。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
