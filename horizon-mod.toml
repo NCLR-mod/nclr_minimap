@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.23"
-description = "0.27.23：自动死亡点仅保留最新一个，替换旧自动死亡点；保留手动路点和地图档案。"
+version = "0.27.24"
+description = "0.27.24：修复小地图放大超出引擎尺寸后边框与地形错位；保持死亡点和地图档案。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

@@ -24,6 +24,10 @@ use crate::waypoints;
 
 /// 引擎小地图合成纹理的边长（见 horizon-client-render `minimap::SIZE`）。
 const ENGINE_TEXTURE_PX: f64 = 128.0;
+// Host minimap clamps its geometry to this range. Use the exact same
+// effective size for every overlay and hit target, not the raw pinch size.
+const ENGINE_MIN_SIZE:f32=16.0;
+const ENGINE_MAX_SIZE:f32=256.0;
 
 /// 最后一行坐标/路点文字用的纯白。
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -69,9 +73,8 @@ pub(crate) fn ensure_layout(host: &dyn ClientHost) {
         }
     }
     if let Some(scale) = parts.next().and_then(|value| value.trim().parse::<f32>().ok()) {
-        // 0.11.8：不再套用 0.5..1.8 的捏合倍率限制；只挡住非法数值。
         if scale.is_finite() && scale > 0.0 {
-            *lock(&SIZE_SCALE) = scale;
+            *lock(&SIZE_SCALE) = bounded_scale(cfg::size_of(cfg::cfg()),scale);
         }
     }
 }
@@ -80,14 +83,25 @@ fn save_layout(host: &dyn ClientHost) {
     let Ok(path) = ConfigPath::new(LAYOUT_PATH) else {
         return;
     };
-    let line = format!("{}|{:.3}", cfg::cfg().corner, *lock(&SIZE_SCALE));
+    let cfg=cfg::cfg();
+    let scale=bounded_scale(cfg::size_of(cfg),*lock(&SIZE_SCALE));
+    *lock(&SIZE_SCALE)=scale;
+    let line = format!("{}|{:.3}", cfg.corner, scale);
     let _ = host.config_files().write(&path, line.as_bytes());
 }
 
-/// 设置边长 × 捏合倍率。0.11.8 起不再额外夹到 32..256，只留引擎自身的 16..256 硬边界，
-/// 玩家双指可以一路捏到引擎允许的最小 / 最大尺寸。
+fn bounded_scale(base:f32,scale:f32)->f32{
+    let scale=if scale.is_finite()&&scale>0.0{scale}else{1.0};
+    scale.clamp(ENGINE_MIN_SIZE/base,ENGINE_MAX_SIZE/base)
+}
+fn effective_size(base:f32,scale:f32)->f32{
+    // Pixel-aligned shared size avoids fractional rounding differences.
+    (base*bounded_scale(base,scale)).round().clamp(ENGINE_MIN_SIZE,ENGINE_MAX_SIZE)
+}
+/// The native minimap hook, frame, radar, waypoints, and touch hitbox all
+/// share the same engine-limited final size.
 pub(crate) fn size_now(cfg: cfg::Cfg) -> f32 {
-    (cfg::size_of(cfg) * *lock(&SIZE_SCALE)).max(1.0)
+    effective_size(cfg::size_of(cfg),*lock(&SIZE_SCALE))
 }
 
 /// 设置里的角序号 → 引擎的 `Corner`。
@@ -647,7 +661,7 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
                     a,
                     b,
                     dist0,
-                    scale0: *lock(&SIZE_SCALE),
+                    scale0: size / cfg::size_of(cfg),
                 });
                 *lock(&PRESS) = None;
                 *lock(&DRAG_CORNER) = None;
@@ -678,10 +692,16 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
                 if let Some(state) = pinch.as_mut() {
                     if state.a == event.id || state.b == event.id {
                         if let Some(distance) = finger_distance(&fingers, state.a, state.b) {
-                            // 0.11.8：去掉 0.5..1.8 的倍率上下限，只防非有限/非正数。
                             let next = state.scale0 * distance / state.dist0;
                             if next.is_finite() && next > 0.0 {
-                                *lock(&SIZE_SCALE) = next;
+                                let bounded=bounded_scale(cfg::size_of(cfg),next);
+                                *lock(&SIZE_SCALE)=bounded;
+                                // Rebase at either limit: reverse direction
+                                // immediately shrinks/grows instead of a dead zone.
+                                if bounded!=next{
+                                    state.scale0=bounded;
+                                    state.dist0=distance.max(1.0);
+                                }
                             }
                         }
                         true
@@ -776,5 +796,27 @@ pub(crate) fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> F
             Flow::Cancel
         }
         _ => Flow::Continue,
+    }
+}
+
+#[cfg(test)]
+mod size_tests{
+    use super::*;
+    #[test]fn map_and_overlay_share_native_size_limits(){
+        for base in cfg::SIZES{
+            assert_eq!(effective_size(base,100.0),256.0);
+            assert_eq!(effective_size(base,0.001),16.0);
+            assert_eq!(effective_size(base,f32::NAN),base);
+            assert_eq!(effective_size(base,1.0),base);
+            for size in [16.,64.,128.,256.]{
+                let actual=effective_size(base,size/base);
+                assert_eq!(actual,size);
+                let screen=[800.,600.];
+                for corner in [Corner::TopLeft,Corner::TopRight,Corner::BottomLeft,Corner::BottomRight]{
+                    let (x,y)=origin(screen,corner,actual);
+                    assert!(x>=2.&&y>=2.&&x+actual<=798.&&y+actual<=598.);
+                }
+            }
+        }
     }
 }
