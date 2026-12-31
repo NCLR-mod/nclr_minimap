@@ -2304,7 +2304,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         st.caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key)).and_then(|l|l.background.pending.front())
             .map_or(0,|(_,next)|256usize.saturating_sub(*next))
     }else{0};
-    let total=if remaining>0{256}else{0};
+    let total: usize = if remaining > 0 { 256 } else { 0 };
 
     // 2) 压暗整个屏幕：没采到的地方就是原 mod 那样"露出世界"。
     //    Y 层切片看的是地下，空洞不该透出地面，所以整屏压得几乎不透明。
