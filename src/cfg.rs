@@ -123,7 +123,7 @@ pub(crate) fn set_corner(index: usize) {
     lock(&CFG).corner = index.min(CORNERS.len() - 1);
 }
 
-/// 进世界后的客户端 tick 数（0 = 不在世界里）。
+/// 客户端调度时钟：打开 GUI 不归零，所有后台 IO 仍保持原间隔。
 pub(crate) fn ticks() -> u32 {
     TICKS.load(Ordering::Relaxed)
 }
@@ -279,13 +279,9 @@ pub(crate) fn refresh(host: &mut dyn ClientHost) {
     let disabled=!c.footsteps;drop(c);if disabled{crate::footsteps::reset();}
 }
 
-/// 每个客户端 tick：不在世界里就归零，在就累加，并定期重读设置。
+/// Advance through menus too; playing() is false even in a world with a GUI open.
 pub(crate) fn tick(host: &mut dyn ClientHost) {
-    if !host.playing() {
-        TICKS.store(0, Ordering::Relaxed);
-        return;
-    }
-    let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let ticks = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if ticks == 1 || ticks % 20 == 0 {
         refresh(host);
     }

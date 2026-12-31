@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.26"
-description = "0.27.26：修复经过区块丢失与部分地图不显示，保留单批次采集和原存档。"
+version = "0.27.27"
+description = "0.27.27：世界地图独立纹理、稀疏/连续区块缓存、动态采集预算与保存调度优化。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

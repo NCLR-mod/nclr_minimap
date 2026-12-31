@@ -46,7 +46,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    BlockState, BlockStates, ChunkDeltaCursor, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, LightLayer,
+    BlockState, BlockStates, ChunkDeltaCursor, ClientHost, ConfigFiles, ConfigFileError, ConfigPath, DrawContext, Flow, GuiDraw, Heightmap, Identifier, LightLayer,
     HostBlockStates, LevelRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
@@ -232,6 +232,132 @@ impl Cell {
     }
 }
 
+// Sparse exploration is cheap; sufficiently populated chunks become
+// contiguous fixed-size arrays. Disk records remain byte-for-byte compatible.
+#[derive(Default)]
+struct CellStore{
+    chunks:HashMap<(i32,i32),CellChunk>,
+    len:usize,
+}
+enum CellChunk{
+    Sparse(Vec<(u8,Cell)>),
+    Dense(Box<[Option<Cell>]>),
+}
+impl Default for CellChunk{fn default()->Self{Self::Sparse(Vec::new())}}
+impl CellChunk{
+    fn get(&self,i:u8)->Option<&Cell>{
+        match self{Self::Sparse(v)=>v.binary_search_by_key(&i,|(n,_)|*n).ok().map(|at|&v[at].1),Self::Dense(v)=>v[i as usize].as_ref()}
+    }
+    fn get_mut(&mut self,i:u8)->Option<&mut Cell>{
+        match self{Self::Sparse(v)=>{let at=v.binary_search_by_key(&i,|(n,_)|*n).ok()?;Some(&mut v[at].1)},Self::Dense(v)=>v[i as usize].as_mut()}
+    }
+    fn insert(&mut self,i:u8,c:Cell)->Option<Cell>{
+        if let Some(old)=self.get_mut(i){return Some(std::mem::replace(old,c))}
+        match self{
+            Self::Sparse(v)=>{
+                let at=v.binary_search_by_key(&i,|(n,_)|*n).unwrap_err();
+                v.insert(at,(i,c));
+                if v.len()>=160{
+                    let mut dense=vec![None;256].into_boxed_slice();
+                    for &(n,c) in v.iter(){dense[n as usize]=Some(c);}
+                    *self=Self::Dense(dense);
+                }
+            }
+            Self::Dense(v)=>v[i as usize]=Some(c),
+        }
+        None
+    }
+    fn len(&self)->usize{
+        match self{Self::Sparse(v)=>v.len(),Self::Dense(v)=>v.iter().filter(|c|c.is_some()).count()}
+    }
+    fn iter(&self)->impl Iterator<Item=(u8,&Cell)>{
+        let (s,d):(Option<&[(u8,Cell)]>,Option<&[Option<Cell>]>)=match self{Self::Sparse(v)=>(Some(v.as_slice()),None),Self::Dense(v)=>(None,Some(v.as_ref()))};
+        s.into_iter().flatten().map(|(i,c)|(*i,c)).chain(
+            d.into_iter().flat_map(|v|v.iter().enumerate().filter_map(|(i,c)|c.as_ref().map(|c|(i as u8,c)))))
+    }
+    fn retain(&mut self,mut keep:impl FnMut(u8,&mut Cell)->bool)->usize{
+        match self{
+            Self::Sparse(v)=>{v.retain_mut(|(i,c)|keep(*i,c));v.len()}
+            Self::Dense(v)=>{
+                let mut n=0;
+                for (i,c) in v.iter_mut().enumerate(){
+                    if let Some(value)=c.as_mut(){
+                        if keep(i as u8,value){n+=1;}else{*c=None;}
+                    }
+                }
+                // Avoid retaining a 256-slot array for a few remaining cells.
+                if n<96{
+                    let sparse=v.iter().enumerate().filter_map(|(i,c)|c.map(|c|(i as u8,c))).collect();
+                    *self=Self::Sparse(sparse);
+                }
+                n
+            }
+        }
+    }
+}
+fn cell_address(k:(i32,i32))->((i32,i32),u8){
+    ((k.0.div_euclid(16),k.1.div_euclid(16)),(k.1.rem_euclid(16)*16+k.0.rem_euclid(16))as u8)
+}
+fn cell_position(chunk:(i32,i32),i:u8)->(i32,i32){
+    (chunk.0*16+i32::from(i%16),chunk.1*16+i32::from(i/16))
+}
+impl CellStore{
+    fn len(&self)->usize{self.len}
+    fn is_empty(&self)->bool{self.len==0}
+    fn get(&self,k:&(i32,i32))->Option<&Cell>{let(c,i)=cell_address(*k);self.chunks.get(&c)?.get(i)}
+    fn get_mut(&mut self,k:&(i32,i32))->Option<&mut Cell>{let(c,i)=cell_address(*k);self.chunks.get_mut(&c)?.get_mut(i)}
+    fn contains_key(&self,k:&(i32,i32))->bool{self.get(k).is_some()}
+    fn insert(&mut self,k:(i32,i32),cell:Cell)->Option<Cell>{
+        let(c,i)=cell_address(k);let old=self.chunks.entry(c).or_default().insert(i,cell);
+        if old.is_none(){self.len+=1;}old
+    }
+    fn iter(&self)->impl Iterator<Item=((i32,i32),&Cell)>{
+        self.chunks.iter().flat_map(|(&chunk,v)|v.iter().map(move |(i,c)|(cell_position(chunk,i),c)))
+    }
+    fn keys(&self)->impl Iterator<Item=(i32,i32)>+'_ {self.iter().map(|(k,_)|k)}
+    fn tile_counts(&self)->HashMap<(i32,i32),usize>{
+        let mut counts=HashMap::new();
+        for (&chunk,v) in &self.chunks{
+            let tile=(chunk.0.div_euclid(TILE_EDGE/16),chunk.1.div_euclid(TILE_EDGE/16));
+            *counts.entry(tile).or_default()+=v.len();
+        }
+        counts
+    }
+    fn evict_tiles(&mut self,remove:&HashSet<(i32,i32)>,dirty:&HashSet<(i32,i32)>){
+        let mut removed=0;
+        self.chunks.retain(|&chunk,v|{
+            let tile=(chunk.0.div_euclid(TILE_EDGE/16),chunk.1.div_euclid(TILE_EDGE/16));
+            let keep=!remove.contains(&tile)||dirty.contains(&tile);
+            if !keep{removed+=v.len();}keep
+        });
+        self.len=self.len.saturating_sub(removed);
+    }
+    fn retain(&mut self,mut keep:impl FnMut(&(i32,i32),&mut Cell)->bool){
+        let mut len=0;
+        self.chunks.retain(|&chunk,v|{
+            let n=v.retain(|i,c|keep(&cell_position(chunk,i),c));len+=n;n!=0
+        });
+        self.len=len;
+    }
+}
+impl std::ops::Index<&(i32,i32)> for CellStore{
+    type Output=Cell;
+    fn index(&self,k:&(i32,i32))->&Cell{self.get(k).expect("missing map cell")}
+}
+#[test]fn compact_cells_promote_retain_and_preserve_negative_positions(){
+    let mut s=CellStore::default();
+    for z in -16..0{for x in -16..0{
+        s.insert((x,z),Cell{color:0xff123456,..Cell::default()});
+    }}
+    assert!(matches!(s.chunks.get(&(-1,-1)),Some(CellChunk::Dense(_))));
+    assert_eq!(s.len(),256);assert_eq!(s.keys().count(),256);
+    assert_eq!(s[&(-16,-16)].color,0xff123456);
+    s.get_mut(&(-1,-1)).unwrap().color=0xffabcdef;
+    s.retain(|&k,_|k==(-1,-1));
+    assert_eq!(s.len(),1);assert_eq!(s[&(-1,-1)].color,0xffabcdef);
+    assert!(matches!(s.chunks.get(&(-1,-1)),Some(CellChunk::Sparse(_))));
+    s.retain(|_,_|false);assert!(s.chunks.is_empty()&&s.is_empty());
+}
 #[derive(Clone)]
 pub(crate) struct Marker {
     pub(crate) x: f64,
@@ -255,6 +381,7 @@ static LEVEL_GENERATION:AtomicU32=AtomicU32::new(1);
 #[derive(Default)]
 struct BackgroundQueue {
     pending: VecDeque<((i32,i32),usize)>,
+    batch:usize,
 }
 impl BackgroundQueue {
     fn retain_near(&mut self,center:(i32,i32),radius:i32){
@@ -281,7 +408,7 @@ struct Level {
     revision:u64,
     disk_retry:HashMap<(i32,i32),u64>,
     disk_waiting:HashSet<(i32,i32)>,
-    cells: HashMap<(i32, i32), Cell>,
+    cells: CellStore,
     dirty_tiles:HashSet<(i32,i32)>,
     dirty_cells:HashSet<(i32,i32)>,
     legacy_cells:HashSet<(i32,i32)>,
@@ -321,7 +448,7 @@ impl Level {
             generation:LEVEL_GENERATION.fetch_add(1,Ordering::Relaxed),revision:0,disk_retry:HashMap::new(),disk_waiting:HashSet::new(),
             background:BackgroundQueue::default(),
             chunk_counts:HashMap::new(),
-            cells: HashMap::new(),
+            cells: CellStore::default(),
             dirty_tiles:HashSet::new(),dirty_cells:HashSet::new(),legacy_cells:HashSet::new(),disk_seen:HashSet::new(),
             pending: Vec::new(),
             cursor: 0,
@@ -359,7 +486,7 @@ impl Level {
     }
     fn rebuild_chunk_counts(&mut self){
         self.chunk_counts.clear();
-        for (&k,c) in &self.cells{if c.recorded(){*self.chunk_counts.entry((k.0.div_euclid(16),k.1.div_euclid(16))).or_default()+=1;}}
+        for (k,c) in self.cells.iter(){if c.recorded(){*self.chunk_counts.entry((k.0.div_euclid(16),k.1.div_euclid(16))).or_default()+=1;}}
     }
     fn mark_missing(&mut self,k:(i32,i32)){
         if self.missing.len()<MISSING_CAP&&self.missing.insert(k){self.missing_queue.push_back(k);}
@@ -525,6 +652,233 @@ fn grid(x: f64, q: i32) -> i32 {
     (x / q as f64).round() as i32
 }
 
+// Per-mod dynamic texture, not the globally shared horizon/modimage slot.
+const MAP_TEXTURE_ID:&str="nclr_minimap:world_terrain";
+const MAP_TEXTURE_MAX:i32=1024;
+const MAP_TEXTURE_MARGIN:i32=96;
+const MAP_TEXTURE_REFRESH:u64=250;
+static MAP_TEXTURE_ALLOCATED:AtomicBool=AtomicBool::new(false);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct MapImageFrame{origin:[i32;2],size:[i32;2],stride:i32}
+impl MapImageFrame{
+    fn new(area:[f32;4],center:[f64;2],scale:f64)->Option<Self>{
+        if !scale.is_finite()||scale<=0.||!center.iter().all(|v|v.is_finite())||
+            !area.iter().all(|v|v.is_finite())||area[2]<=0.||area[3]<=0.{return None}
+        let n=scale.floor().clamp(1.,64.)as u32;
+        let stride=(1u32<<(31-n.leading_zeros()))as i32;
+        let mut origin=[0;2];let mut size=[0;2];
+        for axis in 0..2{
+            let half=f64::from(area[axis+2])*scale/2.;
+            let lo=((center[axis]-half)/f64::from(stride)).floor()as i32;
+            let hi=((center[axis]+half)/f64::from(stride)).ceil()as i32;
+            let need=hi.checked_sub(lo)?.max(1);
+            // Never lose exact detail merely to fit an oversized screen.
+            // The rectangle renderer handles views wider than the atlas.
+            if need>MAP_TEXTURE_MAX{return None}
+            let pad=((MAP_TEXTURE_MAX-need)/2).min(MAP_TEXTURE_MARGIN);
+            size[axis]=need+pad*2;
+            origin[axis]=lo.checked_sub(pad)?.checked_mul(stride)?;
+        }
+        Some(Self{origin,size,stride})
+    }
+    fn bounds(self)->[f64;4]{
+        [f64::from(self.origin[0]),f64::from(self.origin[1]),
+         f64::from(self.origin[0])+f64::from(self.size[0]*self.stride),
+         f64::from(self.origin[1])+f64::from(self.size[1]*self.stride)]
+    }
+    fn covers(self,area:[f32;4],center:[f64;2],scale:f64)->bool{
+        let b=self.bounds();let x=f64::from(area[2])*scale*0.5;let z=f64::from(area[3])*scale*0.5;
+        center[0]-x>=b[0]&&center[1]-z>=b[1]&&center[0]+x<=b[2]&&center[1]+z<=b[3]
+    }
+    fn dst(self,area:[f32;4],center:[f64;2],scale:f64)->[f32;4]{
+        [area[0]+area[2]*0.5+((f64::from(self.origin[0])-center[0])/scale)as f32,
+         area[1]+area[3]*0.5+((f64::from(self.origin[1])-center[1])/scale)as f32,
+         (f64::from(self.size[0]*self.stride)/scale)as f32,
+         (f64::from(self.size[1]*self.stride)/scale)as f32]
+    }
+    fn sample(self,k:(i32,i32))->Option<(usize,u16)>{
+        let x=k.0.checked_sub(self.origin[0])?;let z=k.1.checked_sub(self.origin[1])?;
+        if x<0||z<0||x>=self.size[0]*self.stride||z>=self.size[1]*self.stride{return None}
+        let dx=2*x.rem_euclid(self.stride)+1-self.stride;
+        let dz=2*z.rem_euclid(self.stride)+1-self.stride;
+        Some(((z/self.stride*self.size[0]+x/self.stride)as usize,(dx*dx+dz*dz)as u16))
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ImageScope{archive:String,dim:String,layer:LevelKey,color:u8,generation:u32}
+#[derive(Clone)]
+struct ImageMeta{scope:ImageScope,frame:MapImageFrame,revision:u64,filled:usize}
+struct TextureBuild{
+    meta:ImageMeta,chunks:VecDeque<(i32,i32)>,rgba:Vec<u8>,distance:Vec<u16>,
+}
+impl TextureBuild{
+    fn new(scope:ImageScope,frame:MapImageFrame,level:&Level,center:[f64;2])->Self{
+        let b=frame.bounds();let mut chunks:Vec<_>=level.chunk_counts.keys().copied().filter(|&(x,z)|{
+            let x=f64::from(x)*16.;let z=f64::from(z)*16.;
+            x<b[2]&&x+16.>b[0]&&z<b[3]&&z+16.>b[1]
+        }).collect();
+        let c=((center[0].floor()as i32).div_euclid(16),(center[1].floor()as i32).div_euclid(16));
+        chunks.sort_unstable_by_key(|&k|(region_distance(k,c),k));
+        let n=(frame.size[0]*frame.size[1])as usize;
+        Self{meta:ImageMeta{scope,frame,revision:level.revision,filled:0},chunks:chunks.into(),
+            rgba:vec![0;n*4],distance:if frame.stride==1{Vec::new()}else{vec![u16::MAX;n]}}
+    }
+    fn paint(&mut self,level:&Level,chunk:(i32,i32)){
+        let Some(cells)=level.cells.chunks.get(&chunk)else{return};
+        for (i,cell) in cells.iter(){
+            if !cell.recorded(){continue}
+            let Some((at,distance))=self.meta.frame.sample(cell_position(chunk,i))else{continue};
+            // A zoomed-out texel represents a group of blocks. Choose an actual
+            // nearest observation, never generate an unobserved terrain colour.
+            if let Some(old)=self.distance.get_mut(at){
+                if distance>=*old{continue}*old=distance;
+            }
+            let rgba=&mut self.rgba[at*4..at*4+4];
+            let was=rgba[3]!=0;let color=mode_cell_color(cell,self.meta.scope.color);
+            if color==0{rgba.fill(0);if was{self.meta.filled=self.meta.filled.saturating_sub(1);}}
+            else{
+                rgba.copy_from_slice(&[((color>>16)&255)as u8,((color>>8)&255)as u8,(color&255)as u8,255]);
+                if !was{self.meta.filled+=1;}
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct MapTexture{
+    build:Option<TextureBuild>,uploaded:Option<ImageMeta>,last_upload:u64,failed:bool,
+}
+// Frame hook owns texture uploads. ScreenRenderPost only composes bounded
+// batches and draws; no image upload is performed while panning.
+pub(crate) fn upload_texture(host:&mut dyn ClientHost){
+    if !is_open(host){
+        if MAP_TEXTURE_ALLOCATED.swap(false,Ordering::Relaxed){
+            if let Ok(id)=Identifier::parse(MAP_TEXTURE_ID){let _=host.free_dynamic_texture(&id);}
+        }
+        if let Ok(mut st)=STATE.try_lock(){
+            if st.terrain.texture.build.is_some()||st.terrain.texture.uploaded.is_some()||st.terrain.texture.failed{
+                st.terrain.texture=MapTexture::default();
+            }
+        }
+        return
+    }
+    if host.hook_budget_remaining().is_some_and(|ms|ms<30){return}
+    let job={
+        let Ok(mut st)=STATE.try_lock()else{return};
+        if st.drag.as_ref().is_some_and(|d|d.moved)||!st.terrain.texture.build.as_ref().is_some_and(|b|b.chunks.is_empty()){return}
+        // Reject a queued image after archive, dimension, layer or color change.
+        let dim=view_dim_of(&st);
+        let Some(b)=st.terrain.texture.build.as_ref()else{return};
+        let scope=&b.meta.scope;
+        let valid=scope.archive==st.world_key&&scope.dim==dim&&scope.color==st.color_mode
+            &&st.caches.get(&dim).is_some_and(|c|c.cave.key(1)==scope.layer&&
+                c.levels.get(&scope.layer).is_some_and(|l|l.generation==scope.generation));
+        if !valid{st.terrain.texture.build=None;return}
+        st.terrain.texture.build.take().unwrap()
+    };
+    let Ok(id)=Identifier::parse(MAP_TEXTURE_ID)else{return};
+    let frame=job.meta.frame;
+    let (w,h)=(frame.size[0]as u32,frame.size[1]as u32);
+    let allocated=MAP_TEXTURE_ALLOCATED.load(Ordering::Relaxed);
+    let ok=if allocated{
+        host.update_dynamic_texture(&id,w,h,&job.rgba).is_ok()
+    }else{host.create_dynamic_texture(&id,w,h,&job.rgba).is_ok()};
+    let ok=if !ok&&allocated{
+        // Changing dimensions or a resource reload can invalidate the slot.
+        let _=host.free_dynamic_texture(&id);
+        host.create_dynamic_texture(&id,w,h,&job.rgba).is_ok()
+    }else{ok};
+    MAP_TEXTURE_ALLOCATED.store(ok,Ordering::Relaxed);
+    let mut st=lock(&STATE);
+    if st.world_key!=job.meta.scope.archive{return}
+    let tex=&mut st.terrain.texture;
+    tex.last_upload=host.millis();
+    if ok{tex.uploaded=Some(job.meta);}
+    else{tex.uploaded=None;tex.failed=true;}
+}
+fn texture_stage(host:&dyn ClientHost,tex:&mut MapTexture,level:&Level,scope:ImageScope,
+    area:[f32;4],center:[f64;2],scale:f64,dragging:bool,restored:bool)->bool{
+    if tex.failed{return false}
+    let Some(frame)=MapImageFrame::new(area,center,scale)else{tex.build=None;return false};
+    let now=host.millis();
+    if tex.uploaded.as_ref().is_some_and(|m|m.scope!=scope){tex.uploaded=None;}
+    if tex.build.as_ref().is_some_and(|b|b.meta.scope!=scope||b.meta.frame.stride!=frame.stride
+        ||!b.meta.frame.covers(area,center,scale)){tex.build=None;}
+    let changed=tex.uploaded.as_ref().is_none_or(|m|m.frame.stride!=frame.stride||
+        !m.frame.covers(area,center,scale)||(m.revision!=level.revision&&now.saturating_sub(tex.last_upload)>=MAP_TEXTURE_REFRESH));
+    if !dragging&&!restored{
+        if tex.build.is_none()&&changed{
+            tex.build=Some(TextureBuild::new(scope,frame,level,center));
+        }
+        if let Some(b)=tex.build.as_mut(){
+            let began=host.millis();
+            for i in 0..MAP_BUILD_CHUNKS{
+                if i>0&&host.millis().saturating_sub(began)>=MAP_BUILD_MS{break}
+                let Some(chunk)=b.chunks.pop_front()else{break};
+                b.paint(level,chunk);
+            }
+        }
+    }
+    true
+}
+// The small preview mosaic is used only while an image is pending or the
+// user pans outside its padded frame. Unknown columns remain black.
+fn texture_preview(draw:&mut dyn DrawContext,level:&Level,mode:u8,area:[f32;4],
+    center:[f64;2],scale:f64,covered:Option<[f32;4]>)->usize{
+    let step=(area[2].max(area[3])/40.).ceil().max(8.);
+    let mut batch=Vec::new();
+    let [rx,ry,rw,rh]=area;
+    let mut y=ry;
+    while y<ry+rh{
+        let mut x=rx;
+        while x<rx+rw{
+            let w=step.min(rx+rw-x);let h=step.min(ry+rh-y);
+            if !covered.is_some_and(|r|x>=r[0]&&y>=r[1]&&x+w<=r[0]+r[2]&&y+h<=r[1]+r[3]){
+                let k=((center[0]+f64::from(x+w*0.5-rx-rw*0.5)*scale).floor()as i32,
+                    (center[1]+f64::from(y+h*0.5-ry-rh*0.5)*scale).floor()as i32);
+                if let Some(c)=display_sample(Some(level),k){
+                    let color=mode_cell_color(&c,mode);
+                    if color!=0{batch.push(GuiDraw::Fill{x0:x.round()as i32,y0:y.round()as i32,
+                        x1:(x+w).round()as i32,y1:(y+h).round()as i32,color});}
+                }
+            }
+            x+=step;
+        }
+        y+=step;
+    }
+    let _=draw.gui_paint(&batch);batch.len()
+}
+#[test]fn texture_frame_holds_margin_and_preserves_world_coordinates(){
+    let area=[0.,0.,320.,240.];let f=MapImageFrame::new(area,[-12.5,7.25],1.).unwrap();
+    assert!(f.covers(area,[-12.5,7.25],1.)&&f.covers(area,[20.,20.],1.));
+    assert!(!f.covers(area,[2000.,20.],1.));
+    assert_eq!(f.stride,1);
+    let p=f.dst(area,[-12.5,7.25],1.);
+    let q=f.dst(area,[-11.5,7.25],1.);
+    assert_eq!(p[0]-q[0],1.);
+    assert!(MapImageFrame::new([0.,0.,2100.,240.],[0.,0.],1.).is_none());
+    let coarse=MapImageFrame::new(area,[0.,0.],32.).unwrap();assert_eq!(coarse.stride,32);
+}
+#[test]fn texture_coarse_pixel_chooses_actual_nearest_observation(){
+    let mut l=Level::new();
+    l.put_cell((0,0),Cell{color:0xffaa0000,shaded:0xffaa0000,..Cell::default()});
+    l.put_cell((1,1),Cell{color:0xff00bb00,shaded:0xff00bb00,..Cell::default()});
+    let frame=MapImageFrame{origin:[0,0],size:[2,2],stride:4};
+    let scope=ImageScope{archive:"a".into(),dim:"d".into(),layer:(1,0,0),color:0,generation:l.generation};
+    let mut b=TextureBuild::new(scope,frame,&l,[0.,0.]);b.paint(&l,(0,0));
+    assert_eq!(&b.rgba[..4],&[0,0xbb,0,255]);
+    assert!(b.rgba[4..].iter().all(|&v|v==0));
+}
+#[test]fn texture_only_paints_genuine_samples_and_handles_negative_chunks(){
+    let mut l=Level::new();l.put_cell((-1,-1),Cell{color:0xff123456,shaded:0xff123456,..Cell::default()});
+    let frame=MapImageFrame{origin:[-16,-16],size:[32,32],stride:1};
+    let scope=ImageScope{archive:"a".into(),dim:"d".into(),layer:(1,0,0),color:0,generation:l.generation};
+    let mut b=TextureBuild::new(scope,frame,&l,[0.,0.]);
+    b.paint(&l,(-1,-1));
+    let (at,_)=frame.sample((-1,-1)).unwrap();
+    assert_eq!(&b.rgba[at*4..at*4+4],&[0x12,0x34,0x56,255]);
+    assert_eq!(b.meta.filled,1);
+    assert_eq!(b.rgba.iter().filter(|&&v|v==255).count(),1);
+}
 /// 画好的地形批次：视野和缓存没变就直接复用，不再每帧重排几万个矩形。
 struct TerrainBuild {
     chunks:VecDeque<(i32,i32)>,
@@ -538,6 +892,8 @@ struct TerrainBuild {
     versions:Vec<(LevelKey,u32,u64)>,
 }
 struct Terrain {
+    last_view:Option<(String,f64,f64,f64,bool,CaveView)>,
+    texture:MapTexture,
     build:Option<TerrainBuild>,
     last_restore:Option<u64>,
     batch: Vec<GuiDraw>,
@@ -568,7 +924,7 @@ fn terrain_translation(center:[f64;2],origin:[f64;2],scale:f64)->[i32;2]{
 impl Terrain {
     fn new() -> Self {
         Self {
-            build:None,last_restore:None,
+            last_view:None,texture:MapTexture::default(),build:None,last_restore:None,
             batch: Vec::new(),
             dim: String::new(),
             key: [i64::MIN; 14],
@@ -927,6 +1283,7 @@ pub(crate) fn open(host: &mut dyn ClientHost) {
     let camera = host.camera();
     let mut st = lock(&STATE);
     st.frames = 0;
+    st.terrain=Terrain::new();
     st.tab = 0;
     st.tab_page = 0;
     st.selected = None;
@@ -1059,7 +1416,7 @@ fn check_death_waypoint(host: &dyn ClientHost) {
 /// 0.13.0：原版每 10 tick 全量 scan_markers 太吃性能，改成
 /// 地图开着且开启「实体显示」才 2 秒扫一次；死亡点标点每 2 秒独立检查。
 pub(crate) fn tick_scan(host: &dyn ClientHost, mobs: bool) {
-    if !world_ready(host){return}
+    if host.local_player().is_none()||!world_ready(host){return}
     let ticks = cfg::ticks();
     if ticks % 40 == 0 {
         check_death_waypoint(host);
@@ -1778,7 +2135,7 @@ impl<'a> CacheReader<'a> {
 }
 
 fn recompute_shading(level: &mut Level, key: LevelKey) {
-    let keys: Vec<(i32, i32)> = level.cells.keys().copied().collect();
+    let keys: Vec<(i32, i32)> = level.cells.keys().collect();
     let mut changed=false;
     for grid_key in keys {
         let Some(cell) = level.cells.get(&grid_key).copied() else {
@@ -2015,7 +2372,7 @@ pub(crate) fn ensure_world(host:&dyn ClientHost)->bool{
     world_ready(host)
 }
 fn flush_due(ticks:u32,recovering:bool,urgent:bool)->bool{
-    recovering||ticks==0||if urgent{ticks%2==1}else{ticks%FLUSH_INTERVAL==1}
+    recovering||if urgent{ticks%2==1}else{ticks%FLUSH_INTERVAL==1}
 }
 pub(crate) fn persist_tick(host:&mut dyn ClientHost){
     let ticks=cfg::ticks();let ready=ensure_world(host);
@@ -2030,7 +2387,7 @@ pub(crate) fn persist_tick(host:&mut dyn ClientHost){
         finish_recovery(host);
     }
     if ticks%4==3{trim_global(&mut lock(&STATE));}
-    if ticks%600==0{let _=checkpoint_active(host);}
+    if ticks!=0&&ticks%600==0{let _=checkpoint_active(host);}
     if export::preparing(){export::prepare_tick(host);}
 }
 
@@ -2264,7 +2621,11 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         cache.cave
     };
 
-    st.dirty=true; // Persist UI zoom, drag, and view changes as before.
+    // Dirty metadata only if the saved view actually changes.
+    let view={let c=&st.caches[&view_dim];(view_dim.clone(),c.center_x,c.center_z,c.scale,c.follow,c.cave)};
+    if st.terrain.last_view.as_ref()!=Some(&view){
+        st.terrain.last_view=Some(view);st.dirty=true;
+    }
     // 格子粗细：一帧别超过 4.5 万个格子，小屏也至少 2 像素。
     let cell = ((rw * rh / MAX_CELLS).sqrt())
         .max(rh / 220.0)
@@ -2296,7 +2657,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
     let now=host.millis();
     let restored=if ram_available&&!dragging&&frame>0
         &&st.terrain.last_restore.is_none_or(|last|now.saturating_sub(last)>=MAP_RESTORE_MS)
-        &&st.terrain.build.is_none()&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
+        &&st.terrain.build.is_none()&&st.terrain.texture.build.as_ref().is_none_or(|b|b.chunks.is_empty())&&can_open_layer(st.caches.get(&view_dim).unwrap(),layer_key){
         st.terrain.last_restore=Some(now);
         let world_key=st.world_key.clone();
         restore_view(host,&world_key,&view_dim,st.caches.get_mut(&view_dim).unwrap(),layer_key,cx,cz,step,cols,rows,frame,1)
@@ -2347,7 +2708,36 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         shape[10],
         shape[12],
     ];
-    let filled = {
+    let texture_filled={
+        let Maps{caches,terrain,world_key,..}=&mut *st;
+        let level=caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key));
+        level.and_then(|level|{
+            let scope=ImageScope{archive:world_key.clone(),dim:view_dim.clone(),layer:layer_key,color:color_mode,generation:level.generation};
+            if !texture_stage(host,&mut terrain.texture,level,scope,area,[cx,cz],scale,dragging,restored){return None}
+            terrain.build=None;terrain.batch.clear();terrain.shape=[i64::MIN;13];
+            let tex=&mut terrain.texture;
+            draw.push_clip(area);
+            let mut result=0;
+            if let Some(image)=tex.uploaded.as_ref(){
+                let dst=image.frame.dst(area,[cx,cz],scale);
+                // Render coarse resident columns only outside the buffered image.
+                if !image.frame.covers(area,[cx,cz],scale){
+                    result+=texture_preview(draw,level,color_mode,area,[cx,cz],scale,Some(dst));
+                }
+                if draw.sprite(MAP_TEXTURE_ID,[0.,0.,image.frame.size[0]as f32,image.frame.size[1]as f32],dst,None){
+                    result+=image.filled;
+                }else{
+                    // An older host or resource reload rejected our texture.
+                    tex.failed=true;tex.uploaded=None;tex.build=None;
+                    draw.pop_clip();return None
+                }
+            }else{
+                result+=texture_preview(draw,level,color_mode,area,[cx,cz],scale,None);
+            }
+            draw.pop_clip();Some(result)
+        })
+    };
+    let filled = if let Some(n)=texture_filled{n}else {
         let Maps {caches,terrain,frames,..}=&mut *st;
         let level=caches.get(&view_dim).and_then(|c|c.levels.get(&layer_key));
         let count=level.map_or(0,|l|l.cells.len());
@@ -2406,6 +2796,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         if !terrain.batch.is_empty(){terrain.filled}
         else{terrain.build.as_ref().map_or(0,|b|b.filled)}
     };
+    if texture_filled.is_none(){
     draw.push_clip(area);
     if !st.terrain.batch.is_empty(){
         let _=draw.gui_paint(&st.terrain.batch);
@@ -2416,6 +2807,7 @@ pub(crate) fn draw(host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>)
         translate_batch(&mut build.batch,dx.saturating_neg(),dy.saturating_neg());
     }
     draw.pop_clip();
+    }
     if st.grid {
         draw_chunk_grid(draw, area, cx, cz, scale);
     }
@@ -5601,8 +5993,7 @@ fn can_open_layer(cache:&DimCache,key:LevelKey)->bool{
  cache.levels.contains_key(&key)||cache.levels.len()<MAX_LEVELS+4||cache.levels.values().any(|v|v.dirty_tiles.is_empty())
 }
 fn trim_tiles(level:&mut Level,gx:i32,gz:i32){
- let center=tile_of((gx,gz));let mut counts=HashMap::<(i32,i32),usize>::new();
- for &k in level.cells.keys(){*counts.entry(tile_of(k)).or_default()+=1;}
+ let center=tile_of((gx,gz));let counts=level.cells.tile_counts();
  let mut candidates:Vec<_>=counts.into_iter().filter(|(t,_)|!level.dirty_tiles.contains(t)).collect();
  candidates.sort_unstable_by_key(|(t,_)|std::cmp::Reverse((t.0 as i64-center.0 as i64).pow(2)+(t.1 as i64-center.1 as i64).pow(2)));
  let mut remove=HashSet::new();let mut keep=level.cells.len();
@@ -5612,7 +6003,7 @@ fn trim_tiles(level:&mut Level,gx:i32,gz:i32){
 }
 fn evict_clean_regions(level:&mut Level,remove:&HashSet<(i32,i32)>){
  let old=level.cells.len();
- level.cells.retain(|&k,_|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
+ level.cells.evict_tiles(remove,&level.dirty_tiles);
  level.legacy_cells.retain(|&k|!remove.contains(&tile_of(k))||level.dirty_tiles.contains(&tile_of(k)));
  level.disk_seen.retain(|t|!remove.contains(t)||level.dirty_tiles.contains(t));
  let evicted:HashSet<_>=remove.iter().copied().filter(|t|!level.dirty_tiles.contains(t)).collect();
@@ -5627,9 +6018,8 @@ fn make_room_for_tile(level:&mut Level,incoming:(i32,i32),center:(i32,i32),need:
  let overflow=level.cells.len().saturating_add(need).saturating_sub(MAX_CELLS_PER_LEVEL);
  if overflow==0{return true}
  let incoming_distance=region_distance(incoming,center);
- let mut counts=HashMap::<(i32,i32),usize>::new();
- for &k in level.cells.keys(){let t=tile_of(k);if t!=incoming&&!level.dirty_tiles.contains(&t)&&region_distance(t,center)>incoming_distance{*counts.entry(t).or_default()+=1;}}
- let mut candidates:Vec<_>=counts.into_iter().collect();
+ let mut candidates:Vec<_>=level.cells.tile_counts().into_iter().filter(|(t,_)|
+    *t!=incoming&&!level.dirty_tiles.contains(t)&&region_distance(*t,center)>incoming_distance).collect();
  candidates.sort_unstable_by_key(|(t,_)|std::cmp::Reverse((region_distance(*t,center),*t)));
  let mut freed=0;let mut remove=HashSet::new();
  for(t,n)in candidates{freed+=n;remove.insert(t);if freed>=overflow{break}}
@@ -5698,6 +6088,21 @@ fn restore_region(files:&dyn ConfigFiles,world:&str,dim:&str,key:LevelKey,level:
  if level.disk_waiting.remove(&tile){level.built_cols=-1;}
  true
 }
+// Grow only after a full cheap batch; reduce promptly if host calls are
+// expensive. One batch / one visited chunk per acquisition tick remains.
+fn next_background_batch(current:usize,elapsed:u64,cave:bool)->usize{
+    let ceiling=if cave{32}else{64};
+    if elapsed>=4{(current/2).max(4)}
+    else if elapsed<=1{(current+4).min(ceiling)}
+    else{current.min(ceiling)}
+}
+#[test]fn adaptive_batch_remains_small_and_backs_off(){
+    assert_eq!(next_background_batch(16,0,false),20);
+    assert_eq!(next_background_batch(64,0,false),64);
+    assert_eq!(next_background_batch(32,0,true),32);
+    assert_eq!(next_background_batch(32,9,true),16);
+    assert_eq!(next_background_batch(4,100,true),4);
+}
 // Incremental background acquisition. Disk restore, retry/repair and native
 // sampling are distinct tasks, not a single burst of work on a game tick.
 fn background_acquire(host:&dyn ClientHost,world:&LevelRef,world_key:&str,dim:&str,level:&mut Level,
@@ -5717,7 +6122,11 @@ fn background_acquire(host:&dyn ClientHost,world:&LevelRef,world_key:&str,dim:&s
         }
         return
     }
-    let budget=if key.1!=0||band.is_some(){BACKGROUND_CAVE_COLUMNS}else{BACKGROUND_COLUMNS};
+    let cave=key.1!=0||band.is_some();
+    let budget=if level.background.batch==0{
+        if cave{BACKGROUND_CAVE_COLUMNS}else{BACKGROUND_COLUMNS}
+    }else{level.background.batch.min(if cave{32}else{64})};
+    let started=host.millis();
     let mut ask=Vec::with_capacity(budget);
     // At most 256 cheap cache checks and exactly one small native batch.
     while next<256&&ask.len()<budget{
@@ -5725,7 +6134,12 @@ fn background_acquire(host:&dyn ClientHost,world:&LevelRef,world_key:&str,dim:&s
         next+=1;
         if !recorded_sample(level,k){ask.push(k);}
     }
-    if !ask.is_empty(){probe_host(level,host,world,key,&ask,band);}
+    if !ask.is_empty(){
+        probe_host(level,host,world,key,&ask,band);
+        if ask.len()==budget{
+            level.background.batch=next_background_batch(budget,host.millis().saturating_sub(started),cave);
+        }
+    }
     // Retry failed columns on the next pass, skipping successful samples.
     // Rotate unfinished chunks rather than starving newly visited chunks.
     level.clear_missing();

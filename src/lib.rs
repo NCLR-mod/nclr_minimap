@@ -21,7 +21,7 @@ mod waypoint_coords;
 
 use mod_api::{
     ClientHost, ClientTickPreEvent, ClientLevelUnloadEvent, ClientStoppingEvent, Flow, GuiRenderPostEvent, Hooks, KeyConflictContext,
-    KeyRegistration, Minimap, MinimapEvent, Registrar, RegistrationContext, RenderGuiPostEvent, ScreenCharTypedPreEvent,
+    KeyRegistration, Minimap, MinimapEvent, Registrar, RegistrationContext, RenderFramePreEvent, RenderGuiPostEvent, ScreenCharTypedPreEvent,
     ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
     SettingChangedEvent, TouchInputEvent,
@@ -52,13 +52,16 @@ impl Hooks for MinimapMod {
         footsteps::tick(host);
         map::poll_close(host);
         waypoints::ensure(host);
+        // The map screen is not "playing", but the loaded local world
+        // may still tick on a server. Never sample when there is no player.
+        if host.playing() || map::is_open(host) {
+            map::tick_scan(host, cfg::cfg().mobs);
+        }
         if !host.playing() {
             return;
         }
         // Deferred coordinates are valid only for the matching world.
         map::poll_landing(host);
-        let mobs = cfg::cfg().mobs;
-        map::tick_scan(host, mobs);
         // 地图菜单里点的「传送」：输入钩子只有 `&dyn ClientHost`（发不了聊天），
         // 命令先存在 map 里，在这里用 `&mut` 发出去——等同玩家自己敲 `/tp`。
         if let Some(line) = map::take_teleport() {
@@ -115,6 +118,10 @@ impl Hooks for MinimapMod {
     /// 成就弹窗、按键显示和其他 HUD 都还没画，所以它们都在小地图上层，不会再从地形和边框中间穿过去。
     /// 0.11.4：去掉 `priority = 1000` 属性，恢复默认监听注册（和 0.11.1 及按键显示模组同一套格式），
     /// 避免部分客户端读不懂带优先级的 wasm 订阅记录而把整个模组拒载、导致小地图整块不显示。
+    fn render_frame_pre(&self, host: &mut dyn ClientHost, _event: &mut RenderFramePreEvent) {
+        map::upload_texture(host);
+    }
+
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {
         hud::draw(host, event.draw);
     }

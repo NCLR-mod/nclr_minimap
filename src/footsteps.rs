@@ -69,7 +69,8 @@ pub(crate) fn reset(){lock().clear();}
 pub(crate) fn pause(){lock().paused=true;}
 pub(crate) fn tick(host:&dyn ClientHost){
  // Do not keep a history when disabled or while disconnected.
- if !host.playing()||!crate::cfg::cfg().footsteps{reset();return}
+ if !crate::cfg::cfg().footsteps{reset();return}
+ if !host.playing(){if crate::map::is_open(host){pause();}else{reset();}return}
  if crate::cfg::ticks()%5!=0{return}
  let Some(archive)=crate::map::confirmed_archive(host)else{pause();return};
  let Some(p)=host.local_player()else{pause();return};
