@@ -1045,14 +1045,9 @@ fn check_death_waypoint(host: &dyn ClientHost) {
     if !changed || !waypoints::active_for(host) {
         return;
     }
-    if waypoints::has_death_near(&dim, pos.x as f64 + 0.5, pos.z as f64 + 0.5) {
-        lock(&STATE).last_death=Some(current_key);return;
-    }
-    if let Some(saved) = waypoints::add_named(
+    if let Some(saved) = waypoints::record_death(
         host,
-        "死亡点",
-        [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5],
-        0xFF_FF_55_55,
+        [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5],
         &dim,
     ) {
         let mut st=lock(&STATE);st.last_death=Some(current_key);st.notice = Some((format!("已记录{}", saved), st.frames));
@@ -5920,7 +5915,7 @@ fn background_map(host:&dyn ClientHost,frame:u64,explore:bool,refresh:bool){
 }
 
 #[test]fn waypoint_search_supports_names_dimensions_and_positions(){
- let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4,disabled:false,temporary:false};
+ let p=waypoints::Waypoint{name:"Home 主基地".into(),pos:[-35.,64.,120.],color:0xff00ff00,dim:"minecraft:overworld".into(),icon:4,disabled:false,temporary:false,auto_death:false};
  for q in ["","home","HOME","主基地","主世界","overworld","-35","64 120"]{assert!(waypoint_matches(&p,q),"{q}");}
  assert!(!waypoint_matches(&p,"不存在的标点"));
  let mut p=p;p.name="Home Base".into();assert!(waypoint_matches(&p,"hb"));

@@ -33,6 +33,8 @@ pub(crate) struct Waypoint {
     pub(crate) disabled: bool,
     /// Session-only points are never serialized.
     pub(crate) temporary: bool,
+    /// A single automatically managed recent-death point per archive.
+    pub(crate) auto_death: bool,
 }
 
 pub(crate) const ICON_NAMES: [&str; 8] = ["首字母", "星标", "爱心", "旗帜", "家", "骷髅", "菱形", "十字"];
@@ -50,6 +52,18 @@ fn scoped_path(key:&str)->Option<ConfigPath>{
     ConfigPath::new(&format!("nclr_minimap/waypoints_{}.txt",key)).ok()
 }
 
+const DEATH_COLOR:u32=0xFF_FF_55_55;
+// Old versions did not store a source flag. Match only the exact generated
+// names and original automatic marker style/coordinates, not arbitrary names
+// beginning with 死亡点. Once saved, the explicit flag takes precedence.
+fn legacy_auto_death(name:&str,pos:[f64;3],color:u32,dim:&str,icon:u8)->bool{
+    let name=name.trim();
+    let generated=name=="死亡点"||name.strip_prefix("死亡点 ").is_some_and(|suffix|{
+        suffix.parse::<u32>().ok().is_some_and(|n|n>=2&&n.to_string()==suffix)
+    });
+    generated&&color==DEATH_COLOR&&!dim.is_empty()&&icon==0
+        &&pos.iter().all(|v|v.rem_euclid(1.0)==0.5)
+}
 fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -74,6 +88,10 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
             .unwrap_or(0)
             % ICON_NAMES.len() as u8;
         let disabled = match parts.next().map(str::trim) { None | Some("") | Some("0") => false, Some("1") => true, _=>return None };
+        let auto_death=match parts.next().map(str::trim){
+            None|Some("")=>legacy_auto_death(name,[x,y,z],color,&dim,icon),
+            Some("0")=>false,Some("1")=>true,_=>return None,
+        };
         out.push(Waypoint {
             name: if name.trim().is_empty() {
                 "标点".to_string()
@@ -86,16 +104,17 @@ fn parse_points(text: &str) -> Option<Vec<Waypoint>> {
             icon,
             disabled,
             temporary: false,
+            auto_death,
         });
     }
     Some(out)
 }
 
 fn render_points(list: &[Waypoint]) -> String {
-    let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)|禁用(0/1)\n");
+    let mut text = String::from("# 名字|x|y|z|颜色|维度|图标(0-7)|禁用(0/1)|自动死亡点(0/1)\n");
     for point in list.iter().filter(|p| !p.temporary) {
         text.push_str(&format!(
-            "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}|{}\n",
+            "{}|{:.6}|{:.6}|{:.6}|{:08X}|{}|{}|{}|{}\n",
             point.name.replace('|', "_"),
             point.pos[0],
             point.pos[1],
@@ -103,7 +122,8 @@ fn render_points(list: &[Waypoint]) -> String {
             point.color,
             point.dim,
             point.icon,
-            u8::from(point.disabled)
+            u8::from(point.disabled),
+            u8::from(point.auto_death)
         ));
     }
     text
@@ -199,14 +219,19 @@ pub(crate) fn enabled_in_dim(dim: &str) -> Vec<Waypoint> {
     lock(&LIST).iter().filter(|p|point_visible(p,dim)).cloned().collect()
 }
 
-/// 0.13.0：这个位置附近是否已经有自动死亡点（避免重复创建）。
-pub(crate) fn has_death_near(dim: &str, x: f64, z: f64) -> bool {
-    lock(&LIST).iter().any(|point| {
-        !point.temporary && point.dim == dim
-            && point.name.starts_with("死亡点")
-            && (point.pos[0] - x).abs() < 8.0
-            && (point.pos[2] - z).abs() < 8.0
-    })
+/// Replace previous automatically generated death points across dimensions
+/// in this archive in one transaction. Other waypoints are never deleted.
+fn replace_auto_death(list:&mut Vec<Waypoint>,pos:[f64;3],dim:&str)->Option<String>{
+    if !pos.iter().all(|v|v.is_finite())||dim.is_empty()||dim.contains(['|','\n','\r']){return None}
+    list.retain(|p|!p.auto_death||p.temporary);
+    let base="死亡点";
+    let mut name=base.to_owned();let mut suffix=2;
+    while list.iter().any(|p|p.name==name){name=format!("{base} {suffix}");suffix+=1;}
+    list.push(Waypoint{name:name.clone(),pos,color:DEATH_COLOR,dim:dim.to_owned(),icon:0,disabled:false,temporary:false,auto_death:true});
+    Some(name)
+}
+pub(crate) fn record_death(host:&dyn ClientHost,pos:[f64;3],dim:&str)->Option<String>{
+    edit(host,|list|replace_auto_death(list,pos,dim))
 }
 
 /// 现在一共几个路点（给新路点起名、给默认色号）。
@@ -216,7 +241,7 @@ fn push_temporary(list:&mut Vec<Waypoint>,pos:[f64;3],dim:&str)->Option<String>{
     if !pos.iter().all(|p|p.is_finite())||dim.is_empty()||dim.contains(['|','\n','\r'])||list.iter().filter(|p|p.temporary).count()>=128{return None}
     if let Some(p)=list.iter().find(|p|p.temporary&&p.pos==pos&&p.dim==dim){return Some(p.name.clone())}
     let mut n=1;let mut name=format!("临时标点 {n}");while list.iter().any(|p|p.name==name){n+=1;name=format!("临时标点 {n}");}
-    list.push(Waypoint{name:name.clone(),pos,color:0xFF_AA_77_FF,dim:dim.into(),icon:7,disabled:false,temporary:true});Some(name)
+    list.push(Waypoint{name:name.clone(),pos,color:0xFF_AA_77_FF,dim:dim.into(),icon:7,disabled:false,temporary:true,auto_death:false});Some(name)
 }
 pub(crate) fn add_temporary(host:&dyn ClientHost,pos:[f64;3],dim:&str)->Option<String>{
     if !ensure(host)||!active_for(host){return None}push_temporary(&mut lock(&LIST),pos,dim)
@@ -260,7 +285,7 @@ pub(crate) fn add_named_icon(
         let base=if clean.trim().is_empty(){format!("标点 {}",list.len()+1)}else{clean.trim().to_owned()};
         let mut name=base.clone();let mut suffix=2;
         while list.iter().any(|p|p.name==name){name=format!("{base} {suffix}");suffix+=1;}
-        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8,disabled:false,temporary:false});Some(name)
+        list.push(Waypoint{name:name.clone(),pos,color,dim:dim.to_owned(),icon:icon%ICON_NAMES.len()as u8,disabled:false,temporary:false,auto_death:false});Some(name)
     })
 }
 
@@ -334,7 +359,33 @@ mod tests {
   fn stat(&self,_:&ConfigPath)->Result<Option<ConfigStat>,ConfigFileError>{Ok(None)}
   fn delete(&self,_:&ConfigPath)->Result<(),ConfigFileError>{panic!("must not delete unscoped archive")}
  }
- fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4,disabled:false,temporary:false}}
+ fn point(name:&str)->Waypoint{Waypoint{name:name.into(),pos:[-32.,64.,127.],dim:"minecraft:overworld".into(),color:0xffffaa00,icon:4,disabled:false,temporary:false,auto_death:false}}
+ #[test]fn latest_death_replaces_legacy_and_new_points_without_touching_manual(){
+  let mut list=parse_points("死亡点|-32.5|64.5|127.5|FFFF5555|minecraft:overworld|0|0\n死亡点 2|1.5|20.5|3.5|FFFF5555|minecraft:the_nether|0|0\n死亡点附近的家|5|64|5|FFFF5555|minecraft:overworld|0|0\n死亡点 3|1.5|2.5|3.5|FFFF5555|minecraft:overworld|0|0|0").unwrap();
+  assert!(list[0].auto_death&&list[1].auto_death);
+  assert!(!list[2].auto_death&&!list[3].auto_death);
+  assert_eq!(replace_auto_death(&mut list,[4.5,60.5,5.5],"minecraft:the_end").as_deref(),Some("死亡点"));
+  assert_eq!(list.len(),3);
+  assert_eq!(list.iter().filter(|p|p.auto_death).count(),1);
+  assert_eq!(list.iter().find(|p|p.auto_death).unwrap().dim,"minecraft:the_end");
+  let mut roundtrip=parse_points(&render_points(&list)).unwrap();
+  replace_auto_death(&mut roundtrip,[4.5,61.5,5.5],"minecraft:the_end").unwrap();
+  assert_eq!(roundtrip.len(),3);assert_eq!(roundtrip.iter().find(|p|p.auto_death).unwrap().pos,[4.5,61.5,5.5]);
+  assert!(roundtrip.iter().any(|p|p.name=="死亡点 3"&&!p.auto_death));
+ }
+ #[test]fn death_overwrite_is_atomic_and_remains_archive_scoped(){
+  let f=Files::default();let key="sp_A_1234";let other="sp_B_5678";let mut list=vec![point("Home")];
+  assert!(transact(&f,key,&mut list,|l|replace_auto_death(l,[1.5,2.5,3.5],"minecraft:overworld")).is_some());
+  let path=scoped_path(key).unwrap();let old=f.read(&path).unwrap();
+  f.fail.set(true);
+  assert!(transact(&f,key,&mut list,|l|replace_auto_death(l,[20.5,10.5,1.5],"minecraft:the_nether")).is_none());
+  assert_eq!(f.read(&path).unwrap(),old);
+  assert_eq!(list.iter().find(|p|p.auto_death).unwrap().pos,[1.5,2.5,3.5]);
+  f.fail.set(false);
+  assert!(transact(&f,key,&mut list,|l|replace_auto_death(l,[20.5,10.5,1.5],"minecraft:the_nether")).is_some());
+  assert_eq!(read_points(&f,key).unwrap().len(),2);
+  assert!(read_points(&f,other).unwrap().is_empty());
+ }
  #[test]fn legacy_and_precise_waypoints_keep_coordinate_precision(){
   let old=parse_points("Home|-32.50|64.00|127.25|FFFFAA00|minecraft:overworld|4").unwrap();
   assert_eq!(old[0].pos,[-32.5,64.,127.25]);let mut p=point("Precise");p.pos=[-123.456789,64.0625,0.123456];p.dim="custom:dimension".into();
