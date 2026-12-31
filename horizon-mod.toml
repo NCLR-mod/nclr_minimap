@@ -1,7 +1,7 @@
 id = "nclr_minimap"
 name = "小地图"
-version = "0.27.24"
-description = "0.27.24：修复小地图放大超出引擎尺寸后边框与地形错位；保持死亡点和地图档案。"
+version = "0.27.25"
+description = "0.27.25：移除世界路点光柱，仅在标点位置显示名称与距离；保留地图和路点档案。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"

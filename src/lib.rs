@@ -24,7 +24,7 @@ use mod_api::{
     KeyRegistration, Minimap, MinimapEvent, Registrar, RegistrationContext, RenderGuiPostEvent, ScreenCharTypedPreEvent,
     ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
-    SettingChangedEvent, SubmitCustomGeometryEvent, TouchInputEvent,
+    SettingChangedEvent, TouchInputEvent,
 };
 
 #[derive(Default)]
@@ -120,17 +120,8 @@ impl Hooks for MinimapMod {
     }
 
     fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        // 0.8.3：柱顶的标点名字（投影到屏幕后贴文字），留在最上层。
+        // World waypoint name and distance, projected from its actual position.
         beams::labels(host, event);
-    }
-
-    /// 0.8.2：标点的世界光柱（像信标那样竖在世界上，隔着山也看得见）。
-    fn submit_custom_geometry(
-        &self,
-        host: &dyn ClientHost,
-        event: &mut SubmitCustomGeometryEvent<'_>,
-    ) {
-        beams::submit(host, event);
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {

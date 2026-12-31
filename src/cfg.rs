@@ -53,8 +53,8 @@ pub(crate) struct Cfg {
     pub(crate) frame_on: bool,
     /// 坐标后面追加每帧耗时（调试用）。
     pub(crate) perf: bool,
-    /// 标点的世界光柱（0.8.2）。
-    pub(crate) beam: bool,
+    /// 在世界中显示标点名称和水平距离。
+    pub(crate) world_labels: bool,
     /// 原版足迹：只显示近期真实移动，关闭立即清空。
     pub(crate) footsteps:bool,
     pub(crate) footstep_length:usize,
@@ -82,7 +82,7 @@ static CFG: Mutex<Cfg> = Mutex::new(Cfg {
     frame_style: 0,
     frame_on: true,
     perf: false,
-    beam: true,
+    world_labels: true,
     footsteps:true,
     footstep_length:2,
     show_disabled_points:true,
@@ -242,15 +242,14 @@ pub(crate) fn register(r: &mut dyn Registrar) {
         ),
     );
     // Xaero World Map b1.3 offers independent exploration and refresh toggles.
-    let _=r.register_setting(SettingSpec::toggle("show_disabled_points","路点列表：显示已禁用标点",true).tooltip("只影响列表，不会在地图或世界光柱中重新显示禁用的标点。"));
+    let _=r.register_setting(SettingSpec::toggle("show_disabled_points","路点列表：显示已禁用标点",true).tooltip("只影响列表，不会在地图或世界标点文字中重新显示禁用的标点。"));
     let _=r.register_setting(SettingSpec::toggle("record_new","世界地图：记录新区域",true).tooltip("关闭后，未记录的世界地图区域不再探索；已存地图仍可读取与缩放。仅影响世界地图记录，不关闭实时小地图。"));
     let _=r.register_setting(SettingSpec::toggle("record_existing","世界地图：刷新已记录区域",true).tooltip("关闭后，已记录的地图像素不会被主动更新。两个选项都关闭时只浏览已存地图，不删除任何存档。"));
     let _=r.register_setting(SettingSpec::toggle("footsteps","地图足迹（最近移动）",true).tooltip("只保留最后一段实际移动路线，并且最多保留五分钟。关闭立即清空，不上传、不保存轨迹。"));
     let _=r.register_setting(SettingSpec::choice("footstep_length","地图足迹长度",["32 格","64 格","128 格（默认）","256 格"].into_iter().map(str::to_owned),2).tooltip("按实际经过的路径距离截断旧白线，而不是按直线半径或地图缩放。"));
     let _ = r.register_setting(
-        SettingSpec::toggle("beam", "标点的世界光柱", true).tooltip(
-            "每个标点在世界上竖一根像信标那样的光柱（200 格高，越往上越淡），\
-             隔着山也看得见，用来认家的方向。关掉就只在两张地图上画标记。",
+        SettingSpec::toggle("beam", "世界标点文字", true).tooltip(
+            "在标点实际位置上方显示名称与水平距离，无光柱。关闭后仅在两张地图上显示标记。",
         ),
     );
 }
@@ -271,7 +270,7 @@ pub(crate) fn refresh(host: &mut dyn ClientHost) {
     c.frame = host.setting_color("framecolor").unwrap_or(0x5555FF) & 0x00FF_FFFF;
     c.frame_on = host.setting_bool("frameon").unwrap_or(true);
     c.perf = host.setting_bool("perf").unwrap_or(false);
-    c.beam = host.setting_bool("beam").unwrap_or(true);
+    c.world_labels = host.setting_bool("beam").unwrap_or(true);
     c.footsteps=host.setting_bool("footsteps").unwrap_or(true);
     c.footstep_length=host.setting_choice("footstep_length").unwrap_or(2).min(3)as usize;
     c.show_disabled_points=host.setting_bool("show_disabled_points").unwrap_or(true);
